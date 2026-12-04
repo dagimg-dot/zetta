@@ -22,7 +22,7 @@ import { type FormatId, fileName, format, htmlTable, pick } from "./formats";
 import { type HeaderActions, HeaderMenu, type HeaderTarget } from "./HeaderMenu";
 import { type Hidden, hiddenRuns } from "./hidden";
 import { Inspector, type InspectorAction } from "./Inspector";
-import { RowMenu, type RowTarget } from "./RowMenu";
+import { type RowAction, RowMenu, type RowTarget } from "./RowMenu";
 import type { Selection } from "./selection";
 import "./grid.css";
 
@@ -93,6 +93,8 @@ export function Grid(props: {
 	links?: Links;
 	/** Turns on the column menu: sort, filter, hide and copy, from a header button or a right-click. */
 	actions?: Pick<HeaderActions, "sort" | "filter" | "open" | "columns">;
+	/** Actions on a single row for the row menu, given the row's values by column name. */
+	rowActions?: readonly RowAction[];
 	stale?: boolean;
 }) {
 	const id = `g${++gridSeq}`;
@@ -512,9 +514,21 @@ export function Grid(props: {
 		if (!props.selection.rows().has(row)) pickRow(row, "only");
 		const column = col === null ? undefined : props.result.columns[col];
 		const value = col === null ? undefined : props.result.rows[row]?.[col];
+		const one = props.selection.rows().size === 1 ? props.result.rows[row] : undefined;
+		const values = one
+			? Object.fromEntries(props.result.columns.map((c, i) => [c.name, one[i] ?? null]))
+			: null;
 		setRowMenu({
 			at,
 			rows: props.selection.rows().size,
+			row: values
+				? (props.rowActions ?? []).map((a) => ({
+						label: a.label,
+						icon: a.icon,
+						unavailable: a.unavailable,
+						run: () => a.run(values),
+					}))
+				: [],
 			cell:
 				column && value !== undefined
 					? {

@@ -54,3 +54,25 @@
 		min-width: 160px;
 	}
 }
+
+/* An edited row marks the fields that go into the UPDATE, without widening any column. */
+.insert-table tr.changed > td:first-child {
+	box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.insert-table tr.changed label {
+	color: var(--text-accent);
+}
+
+/* A value with line breaks, which a one-line input would drop. */
+.insert-table textarea {
+	display: block;
+	width: 100%;
+	padding: var(--space-1) 9px;
+	border: 1px solid var(--border-control);
+	border-radius: var(--radius-md);
+	background: var(--surface);
+	font-size: var(--text-sm);
+	resize: vertical;
+	outline: none;
+}

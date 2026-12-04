@@ -14,6 +14,24 @@ export interface RowTarget {
 	rows: number;
 	/** The cell that was right-clicked; none for a row number. */
 	cell: { column: string; actions: InspectorAction[]; incoming: InspectorAction[] } | null;
+	/** The owner's actions on the one row picked, bound to its values. Empty when several are. */
+	row: RowItem[];
+}
+
+/** An action on a single row that whoever shows the grid adds to its menu, such as editing it. */
+export interface RowAction {
+	label: string;
+	icon: IconName;
+	/** Why it cannot run on these rows. The item stays in the menu, disabled, and says why. */
+	unavailable?: string;
+	run: (row: Readonly<Record<string, string | null>>) => void;
+}
+
+interface RowItem {
+	label: string;
+	icon: IconName;
+	unavailable?: string;
+	run: () => void;
 }
 
 /** More references than this go into their own submenu, so a much-referenced key keeps the menu short. */
@@ -65,6 +83,7 @@ export function RowMenu(props: {
 		else if (verb === "inspect") a.inspect();
 		else if (verb === "act") props.target?.cell?.actions[Number(arg)]?.run();
 		else if (verb === "ref") props.target?.cell?.incoming[Number(arg)]?.run();
+		else if (verb === "row") props.target?.row[Number(arg)]?.run();
 	};
 
 	const rowsLabel = () => {
@@ -72,8 +91,15 @@ export function RowMenu(props: {
 		return n === 1 ? "1 row" : `${n.toLocaleString()} rows`;
 	};
 
-	const item = (v: string, label: string, icon?: IconName, kbd?: string, detail?: string) => (
-		<Menu.Item value={v} class="pop-item">
+	const item = (
+		v: string,
+		label: string,
+		icon?: IconName,
+		kbd?: string,
+		detail?: string,
+		disabled = false,
+	) => (
+		<Menu.Item value={v} class="pop-item" disabled={disabled}>
 			<span class="pop-icon">
 				<Show when={icon}>{(i) => <Icon name={i()} />}</Show>
 			</span>
@@ -171,6 +197,21 @@ export function RowMenu(props: {
 									{item("rows", t().rows > 1 ? `Copy ${rowsLabel()}` : "Copy row", "copy", "Mod+C")}
 									{formatMenu("as", "Copy as", "code")}
 									{formatMenu("save", "Save as file", "save")}
+									<Show when={t().row.length}>
+										<Menu.Separator class="pop-sep" />
+										<For each={t().row}>
+											{(a, i) =>
+												item(
+													`row:${i()}`,
+													a.label,
+													a.icon,
+													undefined,
+													a.unavailable,
+													!!a.unavailable,
+												)
+											}
+										</For>
+									</Show>
 									<Show when={t().cell?.actions.length}>
 										<Menu.Separator class="pop-sep" />
 										<For each={t().cell?.actions}>

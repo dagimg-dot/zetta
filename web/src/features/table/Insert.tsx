@@ -7,10 +7,21 @@ import { Segmented } from "../../components/ui/Segmented";
 import { SqlText } from "../../components/ui/SqlText";
 import { ApiError, type ResultSet, runQuery, type TableDetail } from "../../lib/api";
 import { formatMs } from "../../lib/format";
-import { type Field, type FieldMode, initialMode, insertSql } from "../../lib/insert";
+import {
+	changed,
+	type Field,
+	type FieldMode,
+	initialMode,
+	insertSql,
+	prefill,
+	type RowValues,
+	rowKey,
+	updateSql,
+} from "../../lib/insert";
 import { announce } from "../../stores/announce";
 import { dialect } from "../../stores/dialect";
 import { setView } from "../../stores/view";
+import { type Draft, takeDraft } from "./draft";
 import { None, Section } from "./parts";
 import "./insert.css";
 
@@ -20,7 +31,33 @@ const modes: { value: FieldMode; label: string }[] = [
 	{ value: "default", label: "Default" },
 ];
 
-type Outcome = { ok: true; result: ResultSet } | { ok: false; error: ApiError };
+/** An UPDATE sets a column to a value or NULL; SQLite has no `set x = default`. */
+const editModes = modes.filter((m) => m.value !== "default");
+
+type Outcome = { ok: true; result: ResultSet; updated: boolean } | { ok: false; error: ApiError };
+
+/** The row being edited: its key, to find it by, and its values, to tell what changed. */
+interface Editing {
+	key: { name: string; type: string; value: string | null }[];
+	original: RowValues;
+}
+
+/** Past this many characters a key value is cut in the heading; the statement keeps it whole. */
+const KEY_NOTE_CHARS = 40;
+
+function keyNote(e: Editing): string {
+	return e.key
+		.map((k) => {
+			const v = k.value ?? "null";
+			return `${k.name} = ${v.length > KEY_NOTE_CHARS ? `${v.slice(0, KEY_NOTE_CHARS)}…` : v}`;
+		})
+		.join(", ");
+}
+
+/** Columns whose value has a line break, which an input would drop, so they get a text area. */
+function tallOf(fields: Record<string, Field>): Set<string> {
+	return new Set(Object.keys(fields).filter((name) => fields[name]?.value.includes("\n")));
+}
 
 function freshFields(d: TableDetail): Record<string, Field> {
 	const soleKey = d.columns.filter((c) => c.primaryKey).length === 1;
@@ -29,7 +66,10 @@ function freshFields(d: TableDetail): Record<string, Field> {
 	);
 }
 
-/** A form with a field per column that writes one row into the table. */
+/**
+ * A form with a field per column that writes one row into the table. Opened on a row from the rows
+ * view, it starts from a copy of that row, or edits the row itself through its primary key.
+ */
 export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 	/** Changes only when the table or its columns do, so a refresh behind the form keeps what was typed. */
 	const shape = createMemo(
@@ -37,17 +77,31 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 			`${props.detail.schema}\0${props.detail.name}\0${props.detail.columns.map((c) => c.name).join("\0")}`,
 	);
 	const [fields, setFields] = createSignal<Record<string, Field>>(freshFields(props.detail));
+	const [editing, setEditing] = createSignal<Editing | null>(null);
+	const [tall, setTall] = createSignal<Set<string>>(new Set());
 	const [busy, setBusy] = createSignal(false);
 	const [outcome, setOutcome] = createSignal<Outcome | null>(null);
 	let controller: AbortController | undefined;
 	onCleanup(() => controller?.abort());
+
+	/** Starts the form over: empty, or from a row. An edit needs the row's whole key, else it is a copy. */
+	const begin = (d: Pick<Draft, "purpose" | "row"> | null) => {
+		const key = d?.purpose === "edit" ? rowKey(props.detail.columns, d.row) : null;
+		const next = d
+			? prefill(props.detail.columns, d.row, key ? "edit" : "copy")
+			: freshFields(props.detail);
+		setEditing(d && key ? { key, original: d.row } : null);
+		setFields(next);
+		setTall(tallOf(next));
+	};
+	begin(takeDraft(props.detail.schema, props.detail.name));
 
 	createEffect(
 		on(
 			shape,
 			() => {
 				controller?.abort();
-				setFields(freshFields(props.detail));
+				begin(null);
 				setOutcome(null);
 				setBusy(false);
 			},
@@ -59,29 +113,73 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 	const patch = (name: string, next: Partial<Field>) =>
 		setFields((all) => ({ ...all, [name]: { ...field(name), ...next } }));
 
-	const sql = createMemo(() =>
-		insertSql(
-			{ schema: props.detail.schema, table: props.detail.name },
-			props.detail.columns.map((c) => ({ name: c.name, field: field(c.name) })),
+	const isChanged = (name: string) => {
+		const e = editing();
+		return !!e && changed(field(name), e.original[name]);
+	};
+
+	/** Null while an edit has changed nothing. */
+	const sql = createMemo(() => {
+		const target = { schema: props.detail.schema, table: props.detail.name };
+		const e = editing();
+		if (e)
+			return updateSql(
+				target,
+				props.detail.columns.map((c) => ({
+					name: c.name,
+					type: c.type,
+					field: field(c.name),
+					original: e.original[c.name],
+				})),
+				e.key,
+				dialect(),
+				true,
+			);
+		return insertSql(
+			target,
+			props.detail.columns.map((c) => ({ name: c.name, type: c.type, field: field(c.name) })),
 			dialect(),
 			props.detail.kind === "table",
-		),
-	);
+		);
+	});
 
 	const submit = async (e: Event) => {
 		e.preventDefault();
-		if (busy() || props.readOnly) return;
+		const text = sql();
+		if (busy() || props.readOnly || text === null) return;
+		const updating = editing() !== null;
 		controller?.abort();
 		const ctl = new AbortController();
 		controller = ctl;
 		setBusy(true);
 		setOutcome(null);
 		try {
-			const result = await runQuery(sql(), { exact: false }, ctl.signal);
+			const result = await runQuery(text, { exact: false }, ctl.signal);
 			if (ctl.signal.aborted) return;
-			setOutcome({ ok: true, result });
-			setFields(freshFields(props.detail));
-			announce(`Inserted a row into ${props.detail.name}`);
+			const stored = result.rows[0];
+			if (updating && !stored) {
+				setOutcome({
+					ok: false,
+					error: new ApiError(
+						"not_found",
+						"No row has this key any more. It may have been changed or deleted since it was opened.",
+						0,
+					),
+				});
+				return;
+			}
+			setOutcome({ ok: true, result, updated: updating });
+			if (updating && stored) {
+				// Keep editing the row as stored, so the next save compares against what is there now.
+				begin({
+					purpose: "edit",
+					row: Object.fromEntries(result.columns.map((c, i) => [c.name, stored[i] ?? null])),
+				});
+				announce(`Updated a row in ${props.detail.name}`);
+			} else {
+				begin(null);
+				announce(`Inserted a row into ${props.detail.name}`);
+			}
 		} catch (err) {
 			if (ctl.signal.aborted) return;
 			setOutcome({
@@ -97,8 +195,15 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 		if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit(e);
 	};
 
+	/** Clears a new row, or puts an edited row back as it was opened. */
 	const reset = () => {
-		setFields(freshFields(props.detail));
+		const e = editing();
+		begin(e ? { purpose: "edit", row: e.original } : null);
+		setOutcome(null);
+	};
+
+	const leaveEdit = () => {
+		begin(null);
 		setOutcome(null);
 	};
 
@@ -107,12 +212,19 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 			<Show when={props.readOnly}>
 				<p class="info-hint">
 					<Icon name="lock" />
-					zetta was started with --read-only, so the database refuses new rows. The statement below
-					can still be copied.
+					zetta was started with --read-only, so the database refuses{" "}
+					{editing() ? "changes" : "new rows"}. The statement below can still be copied.
 				</p>
 			</Show>
 
-			<Section title="New row" note={`${props.detail.columns.length}`}>
+			<Section
+				title={editing() ? "Edit row" : "New row"}
+				note={
+					<Show when={editing()} fallback={`${props.detail.columns.length}`}>
+						{(e) => <span class="mono">{keyNote(e())}</span>}
+					</Show>
+				}
+			>
 				<Show
 					when={props.detail.columns.length}
 					fallback={<None>This table has no columns to fill in.</None>}
@@ -132,11 +244,23 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 									{(c) => {
 										const f = () => field(c.name);
 										const id = () => `insert-${c.name}`;
+										const placeholder = () =>
+											f().mode === "null"
+												? "NULL"
+												: f().mode === "default"
+													? (c.default ?? "default")
+													: "";
+										const input = (value: string) => patch(c.name, { mode: "value", value });
 										return (
-											<tr>
+											<tr classList={{ changed: isChanged(c.name) }}>
 												<td class="mono strong">
 													<div class="key-row">
-														<label for={id()}>{c.name}</label>
+														<label for={id()}>
+															{c.name}
+															<Show when={isChanged(c.name)}>
+																<span class="sr-only"> (changed)</span>
+															</Show>
+														</label>
 														<Show when={c.primaryKey}>
 															<span class="key pk">
 																<Icon name="key" />
@@ -152,32 +276,44 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 													</Show>
 												</td>
 												<td>
-													<Segmented
-														legend={`What ${c.name} gets`}
-														options={modes}
-														value={f().mode}
-														onChange={(mode) => patch(c.name, { mode })}
-													/>
+													<Show when={!c.generated} fallback={<span class="muted">Generated</span>}>
+														<Segmented
+															legend={`What ${c.name} gets`}
+															options={editing() ? editModes : modes}
+															value={f().mode}
+															onChange={(mode) => patch(c.name, { mode })}
+														/>
+													</Show>
 												</td>
 												<td class="wide">
-													<input
-														type="text"
-														id={id()}
-														class="mono"
-														spellcheck={false}
-														autocomplete="off"
-														value={f().mode === "value" ? f().value : ""}
-														placeholder={
-															f().mode === "null"
-																? "NULL"
-																: f().mode === "default"
-																	? (c.default ?? "default")
-																	: ""
+													<Show
+														when={tall().has(c.name)}
+														fallback={
+															<input
+																type="text"
+																id={id()}
+																class="mono"
+																spellcheck={false}
+																autocomplete="off"
+																readOnly={c.generated}
+																value={f().mode === "value" ? f().value : ""}
+																placeholder={placeholder()}
+																onInput={(e) => input(e.currentTarget.value)}
+															/>
 														}
-														onInput={(e) =>
-															patch(c.name, { mode: "value", value: e.currentTarget.value })
-														}
-													/>
+													>
+														<textarea
+															id={id()}
+															class="mono"
+															spellcheck={false}
+															autocomplete="off"
+															readOnly={c.generated}
+															rows={Math.min(8, f().value.split("\n").length)}
+															value={f().mode === "value" ? f().value : ""}
+															placeholder={placeholder()}
+															onInput={(e) => input(e.currentTarget.value)}
+														/>
+													</Show>
 												</td>
 											</tr>
 										);
@@ -190,25 +326,34 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 			</Section>
 
 			<Section title="Statement">
-				<pre class="def-block insert-sql">
-					<SqlText text={sql()} />
-				</pre>
+				<Show when={sql()} fallback={<None>Change a field to build the UPDATE for this row.</None>}>
+					{(text) => (
+						<pre class="def-block insert-sql">
+							<SqlText text={text()} />
+						</pre>
+					)}
+				</Show>
 				<div class="insert-bar">
 					<Button
 						type="submit"
 						variant="primary"
-						icon="plus"
+						icon={editing() ? "check" : "plus"}
 						kbd="Mod+Enter"
 						busy={busy()}
-						disabled={props.readOnly}
+						disabled={props.readOnly || sql() === null}
 					>
-						Insert row
+						{editing() ? "Save changes" : "Insert row"}
 					</Button>
 					<Button variant="quiet" onClick={reset}>
-						Clear
+						{editing() ? "Revert" : "Clear"}
 					</Button>
+					<Show when={editing()}>
+						<Button variant="quiet" icon="plus" onClick={leaveEdit}>
+							New row instead
+						</Button>
+					</Show>
 					<span class="spacer" />
-					<CopyButton variant="quiet" text={sql} what="the statement">
+					<CopyButton variant="quiet" text={() => sql() ?? ""} what="the statement">
 						Copy
 					</CopyButton>
 				</div>
@@ -223,7 +368,8 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 						<div class="insert-done" role="status">
 							<p>
 								<Icon name="check" />
-								Inserted {r.rowCount === 1 || !r.rows.length ? "a row" : `${r.rowCount} rows`} in{" "}
+								{value.updated ? "Updated" : "Inserted"}{" "}
+								{r.rowCount === 1 || !r.rows.length ? "a row" : `${r.rowCount} rows`} in{" "}
 								{formatMs(r.elapsedMs)}.
 								<Button
 									variant="quiet"

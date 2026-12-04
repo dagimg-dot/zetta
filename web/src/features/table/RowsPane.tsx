@@ -3,6 +3,7 @@ import { ColumnList } from "../../components/grid/ColumnList";
 import { Grid, type Links } from "../../components/grid/Grid";
 import { GridSkeleton } from "../../components/grid/GridSkeleton";
 import type { Hidden } from "../../components/grid/hidden";
+import type { RowAction } from "../../components/grid/RowMenu";
 import { SelectionNote } from "../../components/grid/SelectionNote";
 import { createSelection } from "../../components/grid/selection";
 import { Button } from "../../components/ui/Button";
@@ -34,6 +35,7 @@ import { closest, unknownColumn } from "../../lib/sql";
 import { announce } from "../../stores/announce";
 import { openRowsWhere, openTable, setView, view } from "../../stores/view";
 import type { ColumnChoice } from "./ColumnPicker";
+import { openDraft } from "./draft";
 import { Pager } from "./Pager";
 import { QueryBar } from "./QueryBar";
 
@@ -198,6 +200,22 @@ export function RowsPane(props: {
 		setSqlMode(false);
 		applyBuilder({ ...base, filters: [...kept, added] });
 	};
+
+	/** A row opens in the Insert pane, to change it in place or to start a new row from it. */
+	const rowActions = createMemo((): RowAction[] => {
+		const keyed = props.detail?.columns.some((c) => c.primaryKey) ?? false;
+		const open = (purpose: "copy" | "edit") => (row: Readonly<Record<string, string | null>>) =>
+			openDraft({ schema: props.schema, table: props.table, purpose, row });
+		return [
+			{
+				label: "Edit row",
+				icon: "pencil",
+				unavailable: keyed ? undefined : "no primary key",
+				run: open("edit"),
+			},
+			{ label: "Duplicate row", icon: "plus", run: open("copy") },
+		];
+	});
 
 	/** The column menu's sort and filter, which edit the applied builder the way the header and inspector do. */
 	const headerActions = {
@@ -479,6 +497,7 @@ export function RowsPane(props: {
 							columnInfo={(name) => props.detail?.columns.find((c) => c.name === name)}
 							links={links()}
 							actions={headerActions}
+							rowActions={rowActions()}
 							stale={!!rows.error()}
 						/>
 					</div>
