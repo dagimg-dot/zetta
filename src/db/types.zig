@@ -56,6 +56,9 @@ pub const Column = struct {
     primary_key: bool,
     default: ?[]const u8,
     comment: ?[]const u8 = null,
+    /// The database always computes it, as a generated column or an identity that is always
+    /// filled in, so a row can only take DEFAULT for it.
+    generated: bool = false,
 };
 
 pub const ConstraintKind = enum { primary_key, unique, check, foreign_key, exclusion };

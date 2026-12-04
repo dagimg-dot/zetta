@@ -324,9 +324,17 @@ fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.C
             .primary_key = isTrue(row[3]),
             .default = row[4],
             .comment = row[5],
+            .generated = computed(row[7], row[8]),
         };
     }
     return out;
+}
+
+/// From `attidentity` and `attgenerated`: a generated column, or an identity that is always filled in.
+fn computed(identity: ?[]const u8, generated: ?[]const u8) bool {
+    const id: []const u8 = identity orelse "";
+    const gen: []const u8 = generated orelse "";
+    return gen.len > 0 or (id.len > 0 and id[0] == 'a');
 }
 
 fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error!types.TableDetail {
@@ -693,6 +701,15 @@ fn leadingWord(text: []const u8) []const u8 {
 
 fn isTrue(v: ?[]const u8) bool {
     return if (v) |s| s.len > 0 and s[0] == 't' else false;
+}
+
+test "only a column the database always fills in counts as generated" {
+    try std.testing.expect(computed("", "s"));
+    try std.testing.expect(computed("", "v"));
+    try std.testing.expect(computed("a", ""));
+    try std.testing.expect(!computed("d", ""));
+    try std.testing.expect(!computed("", ""));
+    try std.testing.expect(!computed(null, null));
 }
 
 test "trigger type bits decode into events in a fixed order" {

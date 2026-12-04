@@ -134,6 +134,7 @@ fn columns(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diag
             .nullable = isTrue(value(res, r, 2)),
             .primary_key = isTrue(value(res, r, 3)),
             .default = if (value(res, r, 4)) |d| try arena.dupe(u8, d) else null,
+            .generated = isTrue(value(res, r, 5)),
         };
     }
     return out;

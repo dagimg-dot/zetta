@@ -16,7 +16,7 @@ const setup =
     \\create type zetta_oracle.mood as enum ('sad', 'ok', 'happy');
     \\create domain zetta_oracle.posint as integer check (value > 0);
     \\create type zetta_oracle.pair as (n integer, s text);
-    \\create table zetta_oracle.u (id integer primary key, email text unique);
+    \\create table zetta_oracle.u (id integer primary key, email text unique, twice integer generated always as (id * 2) stored, n integer generated always as identity);
 ;
 
 const Case = struct {
@@ -195,6 +195,7 @@ test "the catalog, columns and browse calls agree too" {
         try testing.expectEqualStrings(l.type_name, n.type_name);
         try testing.expectEqual(l.nullable, n.nullable);
         try testing.expectEqual(l.primary_key, n.primary_key);
+        try testing.expectEqual(l.generated, n.generated);
     }
 
     const kn = try native.catalog(arena, &diag);

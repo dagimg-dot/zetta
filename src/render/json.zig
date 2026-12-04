@@ -89,6 +89,7 @@ pub fn columns(w: *Writer, cols: []const db.Column) Writer.Error!void {
         try field(&s, "nullable", c.nullable);
         try field(&s, "primaryKey", c.primary_key);
         try field(&s, "default", c.default);
+        try field(&s, "generated", c.generated);
         try s.endObject();
     }
     try s.endArray();
@@ -121,6 +122,7 @@ pub fn tableDetail(w: *Writer, d: db.TableDetail) Writer.Error!void {
         try field(&s, "nullable", c.nullable);
         try field(&s, "primaryKey", c.primary_key);
         try field(&s, "default", c.default);
+        try field(&s, "generated", c.generated);
         try field(&s, "comment", c.comment);
         try s.endObject();
     }
@@ -463,7 +465,7 @@ test "a table detail matches the API shape" {
     try testing.expectEqualStrings(
         \\{"schema":"main","name":"orders","kind":"table","approxRows":4000,"sizeBytes":{"total":300,"table":200,"indexes":100},"comment":null,
     ++
-        \\"columns":[{"name":"id","type":"integer","nullable":false,"primaryKey":true,"default":null,"comment":"key"}],
+        \\"columns":[{"name":"id","type":"integer","nullable":false,"primaryKey":true,"default":null,"generated":false,"comment":"key"}],
     ++
         \\"constraints":[{"name":"orders_pkey","kind":"primary_key","columns":["id"],"definition":"PRIMARY KEY (id)"}],
     ++

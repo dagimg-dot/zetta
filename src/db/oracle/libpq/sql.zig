@@ -14,7 +14,8 @@ pub const columns =
     \\       format_type(a.atttypid, a.atttypmod),
     \\       not a.attnotnull,
     \\       coalesce(i.indisprimary, false),
-    \\       pg_get_expr(d.adbin, d.adrelid)
+    \\       pg_get_expr(d.adbin, d.adrelid),
+    \\       a.attgenerated <> '' or a.attidentity = 'a'
     \\from pg_attribute a
     \\join pg_class c on c.oid = a.attrelid
     \\join pg_namespace n on n.oid = c.relnamespace

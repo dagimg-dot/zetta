@@ -22,8 +22,10 @@ database: []const u8,
 read_only: bool,
 
 const schemas_sql = "select name from pragma_database_list order by seq";
+/// `table_xinfo` lists generated columns too (hidden 2 and 3); hidden 1 is a virtual table's own.
 const columns_sql =
-    \\select name, type, "notnull", pk, dflt_value from pragma_table_info(?1, ?2)
+    \\select name, type, "notnull", pk, dflt_value, hidden in (2, 3)
+    \\from pragma_table_xinfo(?1, ?2) where hidden <> 1
 ;
 
 pub const Target = struct {
@@ -154,6 +156,7 @@ fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.C
             .nullable = std.mem.eql(u8, row[2].?, "0"),
             .primary_key = !std.mem.eql(u8, row[3].?, "0"),
             .default = row[4],
+            .generated = !std.mem.eql(u8, row[5].?, "0"),
         };
     }
     return out;

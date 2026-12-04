@@ -15,6 +15,7 @@ const col = (name: string, type = "text"): Column => ({
 	nullable: true,
 	primaryKey: false,
 	default: null,
+	generated: false,
 });
 
 const fn = (

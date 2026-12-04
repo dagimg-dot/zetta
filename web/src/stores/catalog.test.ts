@@ -25,6 +25,7 @@ function stubColumns(): { calls: string[]; settle: () => Promise<void> } {
 									nullable: false,
 									primaryKey: true,
 									default: null,
+									generated: false,
 								},
 							],
 						}),

@@ -129,6 +129,19 @@ fn run(f: Fixture) !void {
         try testing.expect(std.mem.indexOf(u8, cols[2].default.?, "none") != null);
     }
 
+    // a computed column is listed and flagged, and an ordinary one beside it is not
+    {
+        var buf: [256]u8 = undefined;
+        try exec(a, try std.fmt.bufPrint(&buf, "create table {s}.calc (id integer primary key, n integer, twice integer generated always as (n * 2) stored)", .{f.schema}));
+        const cols = try a.columns(arena, .{ .schema = f.schema, .table = "calc" }, &diag);
+        try testing.expectEqual(3, cols.len);
+        try testing.expectEqualStrings("twice", cols[2].name);
+        try testing.expect(cols[2].generated);
+        try testing.expect(!cols[0].generated and !cols[1].generated);
+        const d = try a.detail(arena, .{ .schema = f.schema, .table = "calc" }, &diag);
+        try testing.expect(d.columns[2].generated);
+    }
+
     // columns of a missing table is NotFound with a message
     {
         try testing.expectError(error.NotFound, a.columns(arena, .{ .schema = f.schema, .table = "nope" }, &diag));

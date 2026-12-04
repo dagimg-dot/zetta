@@ -51,6 +51,8 @@ export interface Column {
 	nullable: boolean;
 	primaryKey: boolean;
 	default: string | null;
+	/** The database always computes it (a generated column, or an identity always filled in), so a row only takes DEFAULT. */
+	generated: boolean;
 }
 
 export interface Columns {
