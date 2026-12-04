@@ -1,6 +1,7 @@
 // The in-browser demo's server. It runs zetta.wasm against demo.db in memory and answers the
-// pages in its scope: the demo page gets the UI embedded in zetta.wasm, and every /api/ call
-// goes through the same handlers the real server uses. Nothing leaves the browser.
+// pages in its scope: the demo page gets the UI embedded in zetta.wasm, and every call the UI
+// makes to the api/ beside it goes through the same handlers the real server uses. Nothing
+// leaves the browser.
 
 /* global MemoryWasi */
 importScripts("wasi.js");
@@ -43,7 +44,10 @@ async function start() {
 	const at = put(name);
 	const opened = x.zetta_open(at, name.length);
 	x.zetta_free(at, name.length);
-	if (!opened) throw new Error(`zetta could not open the demo database: ${new TextDecoder().decode(output(200))}`);
+	if (!opened)
+		throw new Error(
+			`zetta could not open the demo database: ${new TextDecoder().decode(output(200))}`,
+		);
 
 	return (raw) => {
 		const ptr = put(raw);
@@ -74,8 +78,9 @@ self.addEventListener("message", (event) => {
 self.addEventListener("fetch", (event) => {
 	const url = new URL(event.request.url);
 	if (url.origin !== scope.origin) return;
-	if (url.pathname.startsWith("/api/")) {
-		event.respondWith(answer(event.request, `${url.pathname}${url.search}`));
+	if (url.pathname.startsWith(`${scope.pathname}api/`)) {
+		const path = url.pathname.slice(scope.pathname.length - 1);
+		event.respondWith(answer(event.request, `${path}${url.search}`));
 	} else if (event.request.mode === "navigate" && isDemoPage(url)) {
 		event.respondWith(answer(new Request(url, { method: "GET" }), "/", true));
 	}
@@ -125,12 +130,15 @@ function toResponse(bytes) {
 		const value = line.slice(colon + 1).trim();
 		if (name === "transfer-encoding") chunked = value.toLowerCase().includes("chunked");
 		else if (name === "content-encoding") gzip = value.toLowerCase() === "gzip";
-		else if (!["content-length", "connection", "set-cookie", "keep-alive"].includes(name)) headers.append(name, value);
+		else if (!["content-length", "connection", "set-cookie", "keep-alive"].includes(name))
+			headers.append(name, value);
 	}
 	let body = bytes.subarray(split + 4);
 	if (chunked) body = dechunk(body);
 	const noBody = status === 204 || status === 304;
-	const stream = gzip ? new Blob([body]).stream().pipeThrough(new DecompressionStream("gzip")) : body;
+	const stream = gzip
+		? new Blob([body]).stream().pipeThrough(new DecompressionStream("gzip"))
+		: body;
 	return new Response(noBody ? null : stream, { status, statusText: reason.join(" "), headers });
 }
 

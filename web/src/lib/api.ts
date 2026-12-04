@@ -1,3 +1,5 @@
+import { pageFolder } from "./base";
+
 export type Adapter = "postgres" | "sqlite";
 
 export interface Meta {
@@ -114,10 +116,13 @@ export function onUnauthorized(fn: Listener): () => void {
 	return () => unauthorizedListeners.delete(fn);
 }
 
+/** `path` is relative, like `api/meta`, so zetta works under whatever path a proxy serves it. */
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
 	let res: Response;
 	try {
-		res = await fetch(path, { credentials: "same-origin", ...init });
+		// Outside a page, as in tests, there is no location, and calls go from the root.
+		const folder = pageFolder(globalThis.location?.pathname ?? "/");
+		res = await fetch(folder + path, { credentials: "same-origin", ...init });
 	} catch (e) {
 		throw new ApiError("network", e instanceof Error ? e.message : String(e), 0);
 	}
@@ -142,23 +147,23 @@ function query(params: Record<string, string | number | undefined>): string {
 }
 
 export function getMeta(): Promise<Meta> {
-	return request<Meta>("/api/meta");
+	return request<Meta>("api/meta");
 }
 
 export function getCatalog(): Promise<Catalog> {
-	return request<Catalog>("/api/catalog");
+	return request<Catalog>("api/catalog");
 }
 
 export function getFunctions(): Promise<Functions> {
-	return request<Functions>("/api/functions");
+	return request<Functions>("api/functions");
 }
 
 export function getColumns(schema: string, table: string): Promise<Columns> {
-	return request<Columns>(`/api/columns?${query({ schema, table })}`);
+	return request<Columns>(`api/columns?${query({ schema, table })}`);
 }
 
 export function browse(p: BrowseParams, signal?: AbortSignal): Promise<ResultSet> {
-	return request<ResultSet>(`/api/browse?${query({ ...p })}`, { signal });
+	return request<ResultSet>(`api/browse?${query({ ...p })}`, { signal });
 }
 
 export interface RowCount {
@@ -176,7 +181,7 @@ export function countRows(
 	},
 	signal?: AbortSignal,
 ): Promise<RowCount> {
-	return request<RowCount>(`/api/count?${query({ ...p })}`, { signal });
+	return request<RowCount>(`api/count?${query({ ...p })}`, { signal });
 }
 
 export interface CompiledBuilder {
@@ -186,7 +191,7 @@ export interface CompiledBuilder {
 
 /** The SQL the server would run for a builder, with values written out, for display and editing. */
 export function compileBuilder(q: string, signal?: AbortSignal): Promise<CompiledBuilder> {
-	return request<CompiledBuilder>(`/api/compile?${query({ q })}`, { signal });
+	return request<CompiledBuilder>(`api/compile?${query({ q })}`, { signal });
 }
 
 /**
@@ -202,7 +207,7 @@ export function runQuery(
 	if (how.exact) params.set("count", "exact");
 	if (how.extended) params.set("budget", "extended");
 	const search = params.toString();
-	return request<ResultSet>(search ? `/api/query?${search}` : "/api/query", {
+	return request<ResultSet>(search ? `api/query?${search}` : "api/query", {
 		method: "POST",
 		headers: { "content-type": "text/plain" },
 		body: sql,
@@ -304,7 +309,7 @@ export function getFunction(
 	args: string,
 	signal?: AbortSignal,
 ): Promise<FunctionDetail> {
-	return request<FunctionDetail>(`/api/function?${query({ schema, name, args })}`, { signal });
+	return request<FunctionDetail>(`api/function?${query({ schema, name, args })}`, { signal });
 }
 
 export function getTable(
@@ -312,5 +317,5 @@ export function getTable(
 	table: string,
 	signal?: AbortSignal,
 ): Promise<TableDetail> {
-	return request<TableDetail>(`/api/table?${query({ schema, table })}`, { signal });
+	return request<TableDetail>(`api/table?${query({ schema, table })}`, { signal });
 }
