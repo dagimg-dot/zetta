@@ -19,9 +19,10 @@ pub const Args = struct {
     pub const about =
         \\Serve the web UI
         \\
-        \\Opens the database, prints a URL with a one-time token, and serves the UI
-        \\and the JSON API until stopped. The token is traded for a session cookie
-        \\the first time the URL is opened.
+        \\Opens the database and serves the UI and the JSON API until stopped. Without
+        \\--token it prints a URL that carries a random token. With one it prints the
+        \\plain URL, and the page asks for the token. Either way the token is traded
+        \\for a session cookie in that browser.
     ;
     pub const options = [_]cli.Option{
         common.dsn,
@@ -39,8 +40,9 @@ pub const Args = struct {
         .{ .field = "token", .env = &.{"ZETTA_TOKEN"}, .help =
         \\Access token instead of a random one
         \\
-        \\Useful in containers, where the URL is not visible. 16 to 64 letters, digits and
-        \\- . _ ~, since it travels in a URL and a cookie; `openssl rand -hex 16` makes one.
+        \\For a shared or deployed zetta: the page asks for it, and zetta never prints it.
+        \\16 to 64 letters, digits and - . _ ~, since it can travel in a URL;
+        \\`openssl rand -hex 16` makes one. Wrong tokens are limited to 10 a minute.
         },
         .{ .field = "allow_plain_http", .env = &.{"ZETTA_ALLOW_PLAIN_HTTP"}, .help =
         \\Accept serving unencrypted on a non-loopback address
@@ -97,6 +99,8 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
 
     const random = server.auth.randomToken(ctx.io);
     const token = args.token orelse &random;
+    const session = server.auth.sessionFor(token);
+    var throttle: server.auth.Throttle = .{};
 
     const wanted = args.port orelse default_port;
     var srv = server.Server.listen(ctx.io, adapter, .{
@@ -104,6 +108,8 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
         .port = wanted,
         .next_ports = if (args.port == null) next_ports else 0,
         .token = token,
+        .session = &session,
+        .throttle = &throttle,
         .allowed_hosts = args.allowed_hosts orelse "",
         .statement_timeout_ms = if (args.statement_timeout == 0) null else args.statement_timeout,
         .name = "zetta",
@@ -122,15 +128,17 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
     const port = srv.port();
 
     const info = adapter.info();
-    const url = try std.fmt.allocPrint(ctx.arena, "http://{s}:{d}/?token={s}", .{ try urlHost(ctx.arena, args.host), port, token });
+    const link_token = try linkQuery(ctx.arena, args.token != null, token);
+    const url = try std.fmt.allocPrint(ctx.arena, "http://{s}:{d}/{s}", .{ try urlHost(ctx.arena, args.host), port, link_token });
     try ctx.stderr.print("zetta {s}: {t} database {s}{s}\n", .{ ctx.version, info.name, info.database, if (info.read_only) ", read-only" else "" });
     if (exposure(args) == .plain_http_accepted) try ctx.stderr.print("warning: serving plain HTTP on {s}: the token and every row cross the network unencrypted\n", .{args.host});
     if (port != wanted and wanted != 0) try ctx.stderr.print("port {d} is in use, so zetta took {d}\n", .{ wanted, port });
     if (isWildcard(args.host)) {
         for (try server.net.lanAddresses(ctx.arena)) |a| {
-            try ctx.stderr.print("network: http://{d}.{d}.{d}.{d}:{d}/?token={s}\n", .{ a[0], a[1], a[2], a[3], port, token });
+            try ctx.stderr.print("network: http://{d}.{d}.{d}.{d}:{d}/{s}\n", .{ a[0], a[1], a[2], a[3], port, link_token });
         }
     }
+    if (args.token != null) try ctx.stderr.print("sign in with the token from --token or ZETTA_TOKEN\n", .{});
     try ctx.stderr.flush();
     try ctx.stdout.print("{s}\n", .{url});
     try ctx.stdout.flush();
@@ -147,6 +155,12 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
 /// The port zetta takes when none is given, and how many above it to try when it is taken.
 const default_port = 1993;
 const next_ports = 20;
+
+/// What the printed URL carries after its path: the random token, so the link signs in, and
+/// never a token you chose, which is yours to keep out of logs. The page asks for that one.
+fn linkQuery(arena: std.mem.Allocator, chosen: bool, token: []const u8) ![]const u8 {
+    return if (chosen) "" else std.fmt.allocPrint(arena, "?token={s}", .{token});
+}
 
 const Exposure = enum { fine, needs_token, needs_plain_http_consent, plain_http_accepted };
 
@@ -186,6 +200,13 @@ fn urlHost(arena: std.mem.Allocator, host: []const u8) ![]const u8 {
     if (isWildcard(host)) return "localhost";
     if (std.mem.indexOfScalar(u8, host, ':') != null) return std.fmt.allocPrint(arena, "[{s}]", .{host});
     return host;
+}
+
+test "a token you chose never appears in the printed link, a random one does" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("", try linkQuery(arena_state.allocator(), true, "0123456789abcdef"));
+    try std.testing.expectEqualStrings("?token=abc", try linkQuery(arena_state.allocator(), false, "abc"));
 }
 
 test "loopback needs neither a token nor consent to plain HTTP" {

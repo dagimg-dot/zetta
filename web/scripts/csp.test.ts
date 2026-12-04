@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pageCsp } from "./csp";
+import { pageCsp, signInCsp } from "./csp";
 
 const hashOf = (text: string) =>
 	`'sha256-${new Bun.CryptoHasher("sha256").update(text).digest("base64")}'`;
@@ -48,5 +48,20 @@ describe("the page's security policy", () => {
 
 	test("a script loaded from a file fails the build, since the binary serves only the page", () => {
 		expect(() => pageCsp('<script src="/app.js"></script>')).toThrow("inline everything");
+	});
+});
+
+describe("the sign-in page's security policy", () => {
+	test("allows its styles by hash, no script, and a form that posts only to zetta", () => {
+		const csp = signInCsp("<style>a{}</style><form method=post></form>");
+		expect(directive(csp, "style-src-elem")).toBe(`style-src-elem ${hashOf("a{}")}`);
+		expect(directive(csp, "script-src")).toBeUndefined();
+		expect(directive(csp, "style-src-attr")).toBeUndefined();
+		expect(directive(csp, "form-action")).toBe("form-action 'self'");
+		expect(directive(csp, "frame-ancestors")).toBe("frame-ancestors 'none'");
+	});
+
+	test("a script anywhere on it fails the build", () => {
+		expect(() => signInCsp("<style>a{}</style><script>x()</script>")).toThrow("no script");
 	});
 });

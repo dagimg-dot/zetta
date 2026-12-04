@@ -15,11 +15,21 @@ const qparam = @import("q.zig");
 const ui_index_gz = @embedFile("ui_index");
 /// The policy for that exact page, which allows its inline code by hash. Built alongside it.
 const ui_csp = @embedFile("ui_csp");
+/// The sign-in page, served to a browser without a session. Not gzipped, since most of it is the
+/// font, which is compressed already, and the server writes a notice into it.
+const signin_page = @embedFile("ui_signin");
+const signin_csp = @embedFile("ui_signin_csp");
+
+const log = std.log.scoped(.auth);
 
 pub const Context = struct {
     io: std.Io,
     adapter: db.Adapter,
     token: []const u8,
+    /// The session cookie's value, `auth.sessionFor(token)`.
+    session: []const u8,
+    /// Limits wrong tokens. Null means no limit, for a host where nobody else can guess.
+    throttle: ?*auth.Throttle = null,
     /// Host names to answer to beyond IP addresses and localhost, separated by commas.
     allowed_hosts: []const u8 = "",
     /// Names the session cookie, since browsers share cookies across the ports of one host.
@@ -40,11 +50,14 @@ pub fn serveBytes(ctx: *const Context, arena: Allocator, raw: []const u8, out: *
     return status;
 }
 
-const Route = enum { index, meta, catalog, functions, columns, table, function, count, compile, browse, query, not_found };
+const Route = enum { index, sign_in, meta, catalog, functions, columns, table, function, count, compile, browse, query, not_found };
 
 fn route(method: std.http.Method, path: []const u8) Route {
     const eql = std.mem.eql;
-    if (method == .GET and (eql(u8, path, "/") or eql(u8, path, "/index.html"))) return .index;
+    const page = eql(u8, path, "/") or eql(u8, path, "/index.html");
+    if (method == .GET and page) return .index;
+    // The form posts back to the page's own address, which keeps working under a proxy's path.
+    if (method == .POST and page) return .sign_in;
     if (method == .GET and eql(u8, path, "/api/meta")) return .meta;
     if (method == .GET and eql(u8, path, "/api/catalog")) return .catalog;
     if (method == .GET and eql(u8, path, "/api/functions")) return .functions;
@@ -70,16 +83,17 @@ pub fn handle(ctx: *const Context, arena: Allocator, req: *Request) !std.http.St
     if (guard.refusal(req, ctx.allowed_hosts, target.path)) |no| return fail(req, .forbidden, no.code, no.message);
     const r = route(req.head.method, target.path);
     var name_buf: [auth.cookie_name_max]u8 = undefined;
-    const authed = if (http.cookie(req, auth.cookieName(&name_buf, ctx.port))) |c| auth.matches(c, ctx.token) else false;
+    const authed = if (http.cookie(req, auth.cookieName(&name_buf, ctx.port))) |c| auth.matches(c, ctx.session) else false;
 
     if (r == .index) return index(ctx, arena, req, target, authed);
+    if (r == .sign_in) return signIn(ctx, arena, req, target);
     if (!authed) {
         if (r == .not_found) return fail(req, .not_found, "not_found", "no such route");
         return fail(req, .unauthorized, "unauthorized", "open the URL zetta printed at startup; it carries the access token");
     }
 
     return switch (r) {
-        .index => unreachable,
+        .index, .sign_in => unreachable,
         .meta => meta(ctx, arena, req),
         .catalog => catalog(ctx, arena, req),
         .functions => functions(ctx, arena, req),
@@ -95,25 +109,11 @@ pub fn handle(ctx: *const Context, arena: Allocator, req: *Request) !std.http.St
 }
 
 fn index(ctx: *const Context, arena: Allocator, req: *Request, target: http.Target, authed: bool) !std.http.Status {
-    if (try http.queryParam(arena, target.query, "token")) |given| {
-        if (!auth.matches(given, ctx.token)) return fail(req, .unauthorized, "unauthorized", "wrong token");
-        // Trade the token for a cookie and drop it from the address bar.
-        var buf: [auth.set_cookie_max]u8 = undefined;
-        try req.respond("", .{ .status = .see_other, .extra_headers = &.{
-            .{ .name = "location", .value = "/" },
-            .{ .name = "set-cookie", .value = auth.setCookie(&buf, ctx.port, ctx.token) },
-            .{ .name = "cache-control", .value = "no-store" },
-        } });
-        return .see_other;
-    }
-    if (!authed) {
-        try req.respond(unauthorized_page, .{ .status = .unauthorized, .extra_headers = &.{
-            .{ .name = "content-type", .value = "text/html; charset=utf-8" },
-            .{ .name = "content-security-policy", .value = unauthorized_csp },
-            .{ .name = "x-content-type-options", .value = "nosniff" },
-        } });
-        return .unauthorized;
-    }
+    if (try http.queryParam(arena, target.query, "token")) |given| return checkToken(ctx, arena, req, .{
+        .view_query = target.query,
+        .secure = http.forwardedHttps(req),
+    }, given);
+    if (!authed) return signInPage(arena, req, .unauthorized, "", 0);
     if (!http.acceptsGzip(req)) {
         try req.respond("zetta's UI needs a client that accepts gzip, such as any web browser.\n", .{
             .status = .not_acceptable,
@@ -133,21 +133,104 @@ fn index(ctx: *const Context, arena: Allocator, req: *Request, target: http.Targ
     return .ok;
 }
 
-/// That page has no script, so none may run. Its only styling is in attributes.
-const unauthorized_csp = "default-src 'none'; style-src-attr 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// A sign-in sends one short field; anything longer is not a token.
+const max_sign_in_body = 1024;
 
-const unauthorized_page =
-    \\<!doctype html><meta charset="utf-8"><title>zetta</title>
-    \\<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ea580c'/%3E%3Cg fill='%23fff'%3E%3Crect x='5' y='5' width='4' height='4' rx='1'/%3E%3Crect x='11' y='5' width='4' height='4' rx='1'/%3E%3Crect x='17' y='5' width='4' height='4' rx='1'/%3E%3Crect x='23' y='5' width='4' height='4' rx='1'/%3E%3Crect x='17' y='11' width='4' height='4' rx='1'/%3E%3Crect x='11' y='17' width='4' height='4' rx='1'/%3E%3Crect x='5' y='23' width='4' height='4' rx='1'/%3E%3Crect x='11' y='23' width='4' height='4' rx='1'/%3E%3Crect x='17' y='23' width='4' height='4' rx='1'/%3E%3Crect x='23' y='23' width='4' height='4' rx='1'/%3E%3C/g%3E%3C/svg%3E">
-    \\<meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark">
-    \\<body style="font:14px/1.5 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;box-sizing:border-box">
-    \\<div role="alert" style="max-width:30rem;padding:20px 24px;border:1px solid #8885;border-radius:10px">
-    \\<h1 style="font-size:16px;margin:0 0 8px">This session is not signed in</h1>
-    \\<p>zetta only answers browsers that opened the link it printed at startup. Open the URL from
-    \\the terminal where you ran <code>zetta serve</code>, the one ending in <code>?token=…</code>.</p>
-    \\<p style="margin-bottom:0">If zetta was restarted, it printed a new link and the old one no longer works.</p>
-    \\</div>
-;
+fn signIn(ctx: *const Context, arena: Allocator, req: *Request, target: http.Target) !std.http.Status {
+    // Read before the body, which can reuse the buffer the head was parsed from.
+    const from: SignInFrom = .{ .view_query = try arena.dupe(u8, target.query), .secure = http.forwardedHttps(req) };
+    if (req.head.content_length) |len| {
+        if (len > max_sign_in_body) return fail(req, .payload_too_large, "too_large", "a sign-in is a single token");
+    }
+    var body_buf: [max_sign_in_body]u8 = undefined;
+    const reader = try req.readerExpectContinue(&body_buf);
+    const body = reader.allocRemaining(arena, .limited(max_sign_in_body)) catch |err| switch (err) {
+        error.StreamTooLong => return fail(req, .payload_too_large, "too_large", "a sign-in is a single token"),
+        else => return fail(req, .bad_request, "bad_request", "could not read the sign-in"),
+    };
+    const given = try http.queryParam(arena, body, "token") orelse "";
+    return checkToken(ctx, arena, req, from, given);
+}
+
+/// What a sign-in needs from the request head.
+const SignInFrom = struct {
+    /// The page's query, which the browser goes back to less its token.
+    view_query: []const u8,
+    /// Whether a proxy says the browser came in over HTTPS.
+    secure: bool,
+};
+
+/// Trades a right token for the session cookie and sends the browser back to the page, keeping
+/// the rest of its query so a shared link still opens the table it named.
+fn checkToken(ctx: *const Context, arena: Allocator, req: *Request, from: SignInFrom, given: []const u8) !std.http.Status {
+    if (ctx.throttle) |t| {
+        const wait = t.take(nowSeconds(ctx.io));
+        if (wait > 0) {
+            log.warn("refused a sign-in: {d} tokens were tried in the last minute", .{auth.Throttle.max_guesses});
+            const notice = try std.fmt.allocPrint(arena, "<p class=\"notice\" role=\"alert\">Too many tokens were tried. Wait {d} seconds, then try again.</p>", .{wait});
+            return signInPage(arena, req, .too_many_requests, notice, wait);
+        }
+    }
+    if (!auth.matches(given, ctx.token)) {
+        log.warn("a sign-in gave the wrong token", .{});
+        return signInPage(arena, req, .unauthorized, "<p class=\"notice\" role=\"alert\">That token isn't the one zetta was started with.</p>", 0);
+    }
+    if (ctx.throttle) |t| t.refund();
+    var buf: [auth.set_cookie_max]u8 = undefined;
+    try req.respond("", .{ .status = .see_other, .extra_headers = &.{
+        .{ .name = "location", .value = try returnTo(arena, from.view_query) },
+        .{ .name = "set-cookie", .value = auth.setCookie(&buf, ctx.port, ctx.session, from.secure) },
+        .{ .name = "cache-control", .value = "no-store" },
+    } });
+    return .see_other;
+}
+
+/// The same page with `view_query` less its token. A reference that is only a query keeps the path
+/// the browser used, whatever path a proxy serves zetta under.
+fn returnTo(arena: Allocator, view_query: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '?');
+    var pairs = std.mem.splitScalar(u8, view_query, '&');
+    while (pairs.next()) |pair| {
+        const key = pair[0 .. std.mem.indexOfScalar(u8, pair, '=') orelse pair.len];
+        if (pair.len == 0 or std.mem.eql(u8, key, "token")) continue;
+        if (out.items.len > 1) try out.append(arena, '&');
+        try out.appendSlice(arena, pair);
+    }
+    return out.items;
+}
+
+fn nowSeconds(io: std.Io) u32 {
+    // Wraps after 136 years of uptime, which `Throttle` handles anyway.
+    return @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .awake).toNanoseconds())) / std.time.ns_per_s);
+}
+
+/// Where the server writes a notice into the sign-in page.
+const notice_slot = "<!--notice-->";
+
+/// `notice` is HTML written here, never text from the request. `retry_after_s` is sent when not 0.
+fn signInPage(arena: Allocator, req: *Request, status: std.http.Status, notice: []const u8, retry_after_s: u32) !std.http.Status {
+    // Found here rather than at compile time, which a 70 kB search would slow. web/scripts/signin.ts
+    // fails the build without exactly one slot, and a test below checks the embedded page.
+    const at = std.mem.indexOf(u8, signin_page, notice_slot).?;
+    const page = try std.mem.concat(arena, u8, &.{ signin_page[0..at], notice, signin_page[at + notice_slot.len ..] });
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+        .{ .name = "content-security-policy", .value = signin_csp },
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        // Not no-referrer, under which a browser posts the form with `Origin: null`, which the
+        // guard must refuse. same-origin still keeps a mistyped ?token= from leaving zetta.
+        .{ .name = "referrer-policy", .value = "same-origin" },
+        .{ .name = "retry-after", .value = try std.fmt.allocPrint(arena, "{d}", .{retry_after_s}) },
+    };
+    try req.respond(page, .{
+        .status = status,
+        .keep_alive = http.bodyDone(req),
+        .extra_headers = headers[0..if (retry_after_s > 0) headers.len else headers.len - 1],
+    });
+    return status;
+}
 
 fn meta(ctx: *const Context, arena: Allocator, req: *Request) !std.http.Status {
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -395,7 +478,7 @@ fn testGet(ctx: *const Context, arena: Allocator, target: []const u8) !Response 
 fn testRequest(ctx: *const Context, arena: Allocator, method: []const u8, target: []const u8, body: []const u8) !Response {
     var name_buf: [auth.cookie_name_max]u8 = undefined;
     return testSend(ctx, arena, try std.fmt.allocPrint(arena, "{s} {s} HTTP/1.1\r\nhost: 127.0.0.1\r\ncookie: {s}={s}\r\ncontent-length: {d}\r\n\r\n{s}", .{
-        method, target, auth.cookieName(&name_buf, ctx.port), ctx.token, body.len, body,
+        method, target, auth.cookieName(&name_buf, ctx.port), ctx.session, body.len, body,
     }));
 }
 
@@ -446,7 +529,7 @@ const TestApp = struct {
         var diag: db.Diagnostic = .{};
         const target = try db.dsn.parse(app.arena_state.allocator(), ":memory:");
         const adapter = try db.open(testing.allocator, testing.io, target, .{}, &diag);
-        app.ctx = .{ .io = testing.io, .adapter = adapter, .token = "t", .name = "zetta", .version = "test" };
+        app.ctx = .{ .io = testing.io, .adapter = adapter, .token = "t", .session = "s", .name = "zetta", .version = "test" };
     }
 
     fn deinit(app: *TestApp) void {
@@ -471,7 +554,7 @@ const TestApp = struct {
         const arena = app.arena_state.allocator();
         var name_buf: [auth.cookie_name_max]u8 = undefined;
         return testSend(&app.ctx, arena, try std.fmt.allocPrint(arena, "{s} {s} HTTP/1.1\r\n{s}cookie: {s}={s}\r\ncontent-length: {d}\r\n\r\n{s}", .{
-            method, target, headers, auth.cookieName(&name_buf, app.ctx.port), app.ctx.token, body.len, body,
+            method, target, headers, auth.cookieName(&name_buf, app.ctx.port), app.ctx.session, body.len, body,
         }));
     }
 };
@@ -636,7 +719,7 @@ test "a POST with no length is refused and closed, signed in or not" {
     try app.init();
     defer app.deinit();
     const arena = app.arena_state.allocator();
-    for ([_][]const u8{ "", "cookie: zetta_0=t\r\n" }) |cookie| {
+    for ([_][]const u8{ "", "cookie: zetta_0=s\r\n" }) |cookie| {
         const res = try testSend(&app.ctx, arena, try std.fmt.allocPrint(arena, "POST /api/query HTTP/1.1\r\nhost: 127.0.0.1\r\n{s}\r\n", .{cookie}));
         try testing.expectEqual(.length_required, res.status);
         try testing.expectEqualStrings("close", res.header("connection").?);
@@ -678,7 +761,7 @@ test "a chunked body over the limit closes the connection rather than reading it
     const size = http.max_body + 1;
     const body = try arena.alloc(u8, size);
     @memset(body, ' ');
-    const res = try testSend(&app.ctx, arena, try std.fmt.allocPrint(arena, "POST /api/query HTTP/1.1\r\nhost: 127.0.0.1\r\ncookie: zetta_0=t\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ size, body }));
+    const res = try testSend(&app.ctx, arena, try std.fmt.allocPrint(arena, "POST /api/query HTTP/1.1\r\nhost: 127.0.0.1\r\ncookie: zetta_0=s\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ size, body }));
     try testing.expectEqual(.payload_too_large, res.status);
     try testing.expectEqualStrings("close", res.header("connection").?);
 }
@@ -788,8 +871,122 @@ test "the signed-out page allows no script and cannot be framed" {
     const csp = res.header("content-security-policy").?;
     try testing.expect(std.mem.startsWith(u8, csp, "default-src 'none'"));
     try testing.expect(std.mem.indexOf(u8, csp, "script-src") == null);
+    try testing.expect(std.mem.indexOf(u8, csp, "form-action 'self'") != null);
     try testing.expect(std.mem.indexOf(u8, csp, "frame-ancestors 'none'") != null);
-    try testing.expect(std.mem.indexOf(u8, unauthorized_page, "<script") == null);
+    try testing.expect(std.mem.indexOf(u8, res.body, "<script") == null);
+    try testing.expect(std.mem.indexOf(u8, res.body, notice_slot) == null);
+    try testing.expect(std.mem.indexOf(u8, res.body, "class=\"notice\"") == null);
+    try testing.expectEqualStrings("same-origin", res.header("referrer-policy").?);
+}
+
+test "a form posted with Origin: null is refused, so the page must not cause one" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const res = try testSend(&app.ctx, app.arena_state.allocator(), "POST / HTTP/1.1\r\nhost: 127.0.0.1:1993\r\norigin: null\r\ncontent-length: 7\r\n\r\ntoken=t");
+    try testing.expectEqual(.forbidden, res.status);
+}
+
+/// A sign-in posted from zetta's own page, with these extra header lines.
+fn postSignIn(app: *TestApp, target: []const u8, headers: []const u8, token: []const u8) !Response {
+    const arena = app.arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "token={s}", .{try encode(arena, token)});
+    return testSend(&app.ctx, arena, try std.fmt.allocPrint(arena, "POST {s} HTTP/1.1\r\nhost: 127.0.0.1:1993\r\norigin: http://127.0.0.1:1993\r\n{s}content-type: application/x-www-form-urlencoded\r\ncontent-length: {d}\r\n\r\n{s}", .{ target, headers, body.len, body }));
+}
+
+test "the embedded sign-in page has exactly one place for a notice" {
+    const at = std.mem.indexOf(u8, signin_page, notice_slot).?;
+    try testing.expectEqual(null, std.mem.indexOfPos(u8, signin_page, at + 1, notice_slot));
+}
+
+test "the right token from the form signs in and returns to the view the link named" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const res = try postSignIn(&app, "/?table=users&tab=sql", "", "t");
+    try testing.expectEqual(.see_other, res.status);
+    try testing.expectEqualStrings("?table=users&tab=sql", res.header("location").?);
+    try testing.expectEqualStrings("zetta_0=s; Max-Age=2592000; HttpOnly; SameSite=Lax", res.header("set-cookie").?);
+}
+
+test "a wrong token shows the form again with a notice and no cookie" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const res = try postSignIn(&app, "/", "", "nope");
+    try testing.expectEqual(.unauthorized, res.status);
+    try testing.expectEqual(null, res.header("set-cookie"));
+    try testing.expect(std.mem.startsWith(u8, res.header("content-type").?, "text/html"));
+    try testing.expect(std.mem.indexOf(u8, res.body, "class=\"notice\"") != null);
+}
+
+test "the token leaves the address, and the rest of the link stays" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const arena = app.arena_state.allocator();
+    const res = try testSend(&app.ctx, arena, "GET /?tab=sql&token=t&table=users HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    try testing.expectEqual(.see_other, res.status);
+    try testing.expectEqualStrings("?tab=sql&table=users", res.header("location").?);
+    const bare = try testSend(&app.ctx, arena, "GET /?token=t HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    try testing.expectEqualStrings("?", bare.header("location").?);
+}
+
+test "the cookie carries the session, never the token" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const token = "0123456789abcdef";
+    const session = auth.sessionFor(token);
+    app.ctx.token = token;
+    app.ctx.session = &session;
+    const res = try postSignIn(&app, "/", "", token);
+    const cookie = res.header("set-cookie").?;
+    try testing.expect(std.mem.indexOf(u8, cookie, &session) != null);
+    try testing.expect(std.mem.indexOf(u8, cookie, token) == null);
+    const raw = try testSend(&app.ctx, app.arena_state.allocator(), "GET /api/meta HTTP/1.1\r\nhost: 127.0.0.1\r\ncookie: zetta_0=0123456789abcdef\r\n\r\n");
+    try testing.expectEqual(.unauthorized, raw.status);
+}
+
+test "after ten wrong tokens even the right one waits, and is told how long" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    var throttle: auth.Throttle = .{};
+    app.ctx.throttle = &throttle;
+    try testing.expectEqual(.see_other, (try postSignIn(&app, "/", "", "t")).status);
+    for (0..auth.Throttle.max_guesses) |_| try testing.expectEqual(.unauthorized, (try postSignIn(&app, "/", "", "nope")).status);
+    const res = try postSignIn(&app, "/", "", "t");
+    try testing.expectEqual(.too_many_requests, res.status);
+    try testing.expect(res.header("retry-after") != null);
+    try testing.expectEqual(null, res.header("set-cookie"));
+    try testing.expectEqual(.ok, (try app.get("/api/meta", null)).status);
+}
+
+test "a sign-in posted from another site is refused" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const arena = app.arena_state.allocator();
+    const res = try testSend(&app.ctx, arena, "POST / HTTP/1.1\r\nhost: 127.0.0.1:1993\r\norigin: https://evil.example\r\ncontent-length: 7\r\n\r\ntoken=t");
+    try testing.expectEqual(.forbidden, res.status);
+    try testing.expectEqual(null, res.header("set-cookie"));
+}
+
+test "behind an HTTPS proxy the cookie is never sent over plain HTTP" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const res = try postSignIn(&app, "/", "x-forwarded-proto: https\r\n", "t");
+    try testing.expect(std.mem.endsWith(u8, res.header("set-cookie").?, "; Secure"));
+}
+
+test "a sign-in body over the limit is refused unread" {
+    var app: TestApp = undefined;
+    try app.init();
+    defer app.deinit();
+    const res = try postSignIn(&app, "/", "", "x" ** (max_sign_in_body + 1));
+    try testing.expectEqual(.payload_too_large, res.status);
 }
 
 test "API answers tell a browser not to guess their type" {

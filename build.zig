@@ -4,7 +4,7 @@ const zon = @import("build.zig.zon");
 const Ui = enum {
     /// Run `bun run build` in web/ before compiling.
     bun,
-    /// Use the existing web/dist/index.html.gz and csp.txt as they are.
+    /// Use the existing web/dist files (the page, the sign-in page and their policies) as they are.
     prebuilt,
 };
 
@@ -184,6 +184,8 @@ fn addModules(
     });
     server.addAnonymousImport("ui_index", .{ .root_source_file = b.path("web/dist/index.html.gz") });
     server.addAnonymousImport("ui_csp", .{ .root_source_file = b.path("web/dist/csp.txt") });
+    server.addAnonymousImport("ui_signin", .{ .root_source_file = b.path("web/dist/signin.html") });
+    server.addAnonymousImport("ui_signin_csp", .{ .root_source_file = b.path("web/dist/signin-csp.txt") });
 
     return .{ .sqlite = sqlite, .db = db, .render = render, .server = server };
 }

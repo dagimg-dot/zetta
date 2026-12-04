@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const db = @import("db");
+const auth = @import("auth.zig");
 const handlers = @import("handlers.zig");
 const net = @import("net.zig");
 
@@ -22,6 +23,9 @@ pub const Config = struct {
     /// How many ports above `port` to try when it is taken. 0 makes `port` the only choice.
     next_ports: u16 = 0,
     token: []const u8,
+    /// As `handlers.Context.session` and `.throttle`.
+    session: []const u8,
+    throttle: ?*auth.Throttle = null,
     /// As `handlers.Context.allowed_hosts`.
     allowed_hosts: []const u8 = "",
     /// Applied to every browse and query. Null means no limit.
@@ -50,6 +54,8 @@ pub fn listen(io: Io, adapter: db.Adapter, config: Config) ListenError!Server {
             .io = io,
             .adapter = adapter,
             .token = config.token,
+            .session = config.session,
+            .throttle = config.throttle,
             .allowed_hosts = config.allowed_hosts,
             .port = listener.socket.address.getPort(),
             .statement_timeout_ms = config.statement_timeout_ms,
@@ -213,7 +219,7 @@ test "accepted connections send small writes without waiting for an ACK" {
 }
 
 fn testListen(start: u16, next_ports: u16) ListenError!Server {
-    return listen(std.testing.io, undefined, .{ .host = "127.0.0.1", .port = start, .next_ports = next_ports, .token = "t", .statement_timeout_ms = null, .name = "zetta", .version = "test" });
+    return listen(std.testing.io, undefined, .{ .host = "127.0.0.1", .port = start, .next_ports = next_ports, .token = "t", .session = "s", .statement_timeout_ms = null, .name = "zetta", .version = "test" });
 }
 
 test "a taken port moves to the next free one when moving is allowed" {

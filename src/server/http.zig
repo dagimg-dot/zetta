@@ -30,7 +30,7 @@ pub fn respondError(req: *Request, status: std.http.Status, code: []const u8, me
 /// Whether the connection can take another request: only when this one's body was read to the
 /// end or it never had one. Otherwise the rest of the body would be read as the next request, or
 /// discarded at whatever length the client claimed before the answer goes out.
-fn bodyDone(req: *const Request) bool {
+pub fn bodyDone(req: *const Request) bool {
     return switch (req.server.reader.state) {
         .ready => true,
         .received_head => !req.head.method.requestHasBody(),
@@ -122,6 +122,18 @@ pub fn cookie(req: *const Request, name: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+/// Whether a proxy in front says the browser came in over HTTPS. A client that lies about it
+/// only gets a cookie its browser will not send back over plain HTTP.
+pub fn forwardedHttps(req: *const Request) bool {
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "x-forwarded-proto")) continue;
+        const first = mem.trim(u8, h.value[0 .. mem.indexOfScalar(u8, h.value, ',') orelse h.value.len], " ");
+        return std.ascii.eqlIgnoreCase(first, "https");
+    }
+    return false;
 }
 
 /// True when `Accept-Encoding` lists gzip without `q=0`.

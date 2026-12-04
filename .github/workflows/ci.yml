@@ -38,6 +38,8 @@ jobs:
           path: |
             web/dist/index.html.gz
             web/dist/csp.txt
+            web/dist/signin.html
+            web/dist/signin-csp.txt
           if-no-files-found: error
           retention-days: 1
 

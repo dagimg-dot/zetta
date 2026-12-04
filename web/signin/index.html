@@ -1,0 +1,125 @@
+<!doctype html>
+<!--
+	The page zetta serves to a browser without a session. It runs no script: its policy allows
+	none, so every motion here is CSS. scripts/signin.ts inlines signin.css and the font, and the
+	server writes a notice where the notice comment sits.
+-->
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="light dark" />
+		<meta name="robots" content="noindex" />
+		<title>Sign in · zetta</title>
+		<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ea580c'/%3E%3Cg fill='%23fff'%3E%3Crect x='5' y='5' width='4' height='4' rx='1'/%3E%3Crect x='11' y='5' width='4' height='4' rx='1'/%3E%3Crect x='17' y='5' width='4' height='4' rx='1'/%3E%3Crect x='23' y='5' width='4' height='4' rx='1'/%3E%3Crect x='17' y='11' width='4' height='4' rx='1'/%3E%3Crect x='11' y='17' width='4' height='4' rx='1'/%3E%3Crect x='5' y='23' width='4' height='4' rx='1'/%3E%3Crect x='11' y='23' width='4' height='4' rx='1'/%3E%3Crect x='17' y='23' width='4' height='4' rx='1'/%3E%3Crect x='23' y='23' width='4' height='4' rx='1'/%3E%3C/g%3E%3C/svg%3E" />
+		<link rel="stylesheet" href="./signin.css" />
+	</head>
+	<body>
+		<main class="signin">
+			<section class="brand" aria-hidden="true">
+				<div class="wordmark">
+					<svg viewBox="0 0 32 32" width="20" height="20" aria-hidden="true">
+						<rect width="32" height="32" rx="7" class="tile" />
+						<g class="ink">
+							<rect x="5" y="5" width="4" height="4" rx="1" />
+							<rect x="11" y="5" width="4" height="4" rx="1" />
+							<rect x="17" y="5" width="4" height="4" rx="1" />
+							<rect x="23" y="5" width="4" height="4" rx="1" />
+							<rect x="17" y="11" width="4" height="4" rx="1" />
+							<rect x="11" y="17" width="4" height="4" rx="1" />
+							<rect x="5" y="23" width="4" height="4" rx="1" />
+							<rect x="11" y="23" width="4" height="4" rx="1" />
+							<rect x="17" y="23" width="4" height="4" rx="1" />
+							<rect x="23" y="23" width="4" height="4" rx="1" />
+						</g>
+					</svg>
+					zetta
+				</div>
+				<!--
+					The Grid Z with its ghost cells. Each cell's order sets its delay, so the stroke draws
+					from the top left. The guides run through the gaps between cells, so they line up with
+					the cells at any size, and fade out before they reach the wordmark or the headline.
+				-->
+				<svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+					<defs>
+						<linearGradient id="fade-y" gradientUnits="userSpaceOnUse" x1="0" y1="-40" x2="0" y2="72">
+							<stop offset="0" stop-color="#fff" stop-opacity="0" />
+							<stop offset="0.38" stop-color="#fff" stop-opacity="0.22" />
+							<stop offset="0.62" stop-color="#fff" stop-opacity="0.22" />
+							<stop offset="1" stop-color="#fff" stop-opacity="0" />
+						</linearGradient>
+						<linearGradient id="fade-x" gradientUnits="userSpaceOnUse" x1="-40" y1="0" x2="72" y2="0">
+							<stop offset="0" stop-color="#fff" stop-opacity="0" />
+							<stop offset="0.38" stop-color="#fff" stop-opacity="0.22" />
+							<stop offset="0.62" stop-color="#fff" stop-opacity="0.22" />
+							<stop offset="1" stop-color="#fff" stop-opacity="0" />
+						</linearGradient>
+					</defs>
+					<g class="guides">
+						<line class="d1" x1="10" y1="-40" x2="10" y2="72" stroke="url(#fade-y)" />
+						<line class="d2" x1="16" y1="-40" x2="16" y2="72" stroke="url(#fade-y)" />
+						<line class="d3" x1="22" y1="-40" x2="22" y2="72" stroke="url(#fade-y)" />
+						<line class="d1" x1="-40" y1="10" x2="72" y2="10" stroke="url(#fade-x)" />
+						<line class="d2" x1="-40" y1="16" x2="72" y2="16" stroke="url(#fade-x)" />
+						<line class="d3" x1="-40" y1="22" x2="72" y2="22" stroke="url(#fade-x)" />
+					</g>
+					<g class="ghosts">
+						<rect class="d1" x="5" y="11" width="4" height="4" rx="1" />
+						<rect class="d2" x="11" y="11" width="4" height="4" rx="1" />
+						<rect class="d3" x="23" y="11" width="4" height="4" rx="1" />
+						<rect class="d4" x="5" y="17" width="4" height="4" rx="1" />
+						<rect class="d5" x="17" y="17" width="4" height="4" rx="1" />
+						<rect class="d6" x="23" y="17" width="4" height="4" rx="1" />
+					</g>
+					<g class="cells">
+						<rect class="d0" x="5" y="5" width="4" height="4" rx="1" />
+						<rect class="d1" x="11" y="5" width="4" height="4" rx="1" />
+						<rect class="d2" x="17" y="5" width="4" height="4" rx="1" />
+						<rect class="d3" x="23" y="5" width="4" height="4" rx="1" />
+						<rect class="d4" x="17" y="11" width="4" height="4" rx="1" />
+						<rect class="d5" x="11" y="17" width="4" height="4" rx="1" />
+						<rect class="d6" x="5" y="23" width="4" height="4" rx="1" />
+						<rect class="d7" x="11" y="23" width="4" height="4" rx="1" />
+						<rect class="d8" x="17" y="23" width="4" height="4" rx="1" />
+						<rect class="d9" x="23" y="23" width="4" height="4" rx="1" />
+					</g>
+				</svg>
+				<div class="pitch">
+					<p class="eyebrow">zetta, database explorer</p>
+					<p class="headline">Every schema, table and row, one sign-in away.</p>
+				</div>
+			</section>
+
+			<section class="panel">
+				<form method="post" class="form">
+					<p class="eyebrow">Protected</p>
+					<h1>Sign in</h1>
+					<p class="lede">Enter the access token this zetta was started with.</p>
+					<!--notice-->
+					<label for="token">Access token</label>
+					<input
+						id="token"
+						name="token"
+						type="password"
+						autocomplete="current-password"
+						autocapitalize="off"
+						spellcheck="false"
+						required
+						autofocus
+					/>
+					<button type="submit">
+						Sign in
+						<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+							<path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" />
+						</svg>
+					</button>
+					<p class="hint">
+						It's the value of <code>ZETTA_TOKEN</code>. A zetta started without one made its own
+						and printed it in its link, after <code>?token=</code>. This browser then stays signed
+						in for 30 days, or until the token changes.
+					</p>
+				</form>
+			</section>
+		</main>
+	</body>
+</html>

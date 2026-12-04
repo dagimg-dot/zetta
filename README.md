@@ -109,7 +109,7 @@ docker run --rm -p 127.0.0.1:1993:1993 -e ZETTA_TOKEN \
   --user "$(id -u):$(id -g)" -v "$PWD:/data" workflowjd/zetta serve /data/app.db
 ```
 
-Then open `http://localhost:1993/?token=$ZETTA_TOKEN`. Inside the container zetta listens on all interfaces, so it needs `ZETTA_TOKEN` (16 to 64 letters and digits). It serves plain HTTP, so keep the port on `127.0.0.1` unless a TLS proxy is in front. `--user` lets the container open a file you own.
+Then open `http://localhost:1993` and enter the token, or open `http://localhost:1993/?token=$ZETTA_TOKEN` to skip the form. zetta never prints a token you gave it. Inside the container zetta listens on all interfaces, so it needs `ZETTA_TOKEN` (16 to 64 letters and digits). It serves plain HTTP, so keep the port on `127.0.0.1` unless a TLS proxy is in front. `--user` lets the container open a file you own.
 
 The image is a static binary on `scratch` for amd64 and arm64, also published as `ghcr.io/dagimg-dot/zetta`. `latest` is the newest release and `edge` follows `main`.
 
@@ -133,7 +133,21 @@ services:
     depends_on: [db]
 ```
 
-Put `ZETTA_TOKEN=` and the output of `openssl rand -hex 16` in `.env`, run `docker compose up`, and open the link `docker compose logs zetta` prints. In the image zetta keeps trying the database for 30 seconds while it starts, so it needs no health check; `ZETTA_WAIT` changes how long. Add `ZETTA_READ_ONLY: "true"` to browse a shared database without writes. For SQLite, mount the file's folder and pass `command: ["serve", "/data/app.db"]`, with `user:` set to your own uid and gid.
+Put `ZETTA_TOKEN=` and the output of `openssl rand -hex 16` in `.env`, run `docker compose up`, and open `http://localhost:1993`, which asks for the token. In the image zetta keeps trying the database for 30 seconds while it starts, so it needs no health check; `ZETTA_WAIT` changes how long. Add `ZETTA_READ_ONLY: "true"` to browse a shared database without writes. For SQLite, mount the file's folder and pass `command: ["serve", "/data/app.db"]`, with `user:` set to your own uid and gid.
+
+### Behind a proxy
+
+A team can share one zetta on a server, under a path of a host it already has:
+
+```nginx
+location /db/ {
+    proxy_pass http://127.0.0.1:1993/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Start it with `ZETTA_TOKEN` and `ZETTA_ALLOWED_HOSTS=devapi.example.com`, and everyone signs in at `https://devapi.example.com/db/` with the token. The proxy strips `/db`, and zetta works under whatever path it is served from. Its cookie stays within `/db`, holds a value derived from the token rather than the token itself, and is marked `Secure` when the proxy says the browser came in over HTTPS. A browser stays signed in for 30 days or until the token changes. Wrong tokens are limited to 10 a minute across everyone, so use one from `openssl rand -hex 16` rather than a word.
 
 <details>
 <summary><strong>Postgres support</strong></summary>

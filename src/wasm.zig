@@ -10,7 +10,8 @@ const server = @import("server");
 const log = std.log.scoped(.wasm);
 const gpa = std.heap.wasm_allocator;
 
-/// The page sends it as the `zetta_0` cookie. Nothing leaves the tab, so it guards nothing.
+/// The page sends it as the `zetta_0` cookie, as the session itself. Nothing leaves the tab, so
+/// it guards nothing.
 const token = "wasm";
 /// Nothing can interrupt a statement inside the page, so a runaway query must end by itself.
 const statement_timeout_ms = 15_000;
@@ -53,6 +54,7 @@ export fn zetta_open(ptr: [*]const u8, len: usize) bool {
         .io = io,
         .adapter = adapter,
         .token = token,
+        .session = token,
         .statement_timeout_ms = statement_timeout_ms,
         .name = "zetta",
         .version = build_options.version,

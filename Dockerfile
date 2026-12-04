@@ -59,6 +59,8 @@ COPY vendor/ vendor/
 COPY src/ src/
 COPY --from=web /src/web/dist/index.html.gz web/dist/index.html.gz
 COPY --from=web /src/web/dist/csp.txt web/dist/csp.txt
+COPY --from=web /src/web/dist/signin.html web/dist/signin.html
+COPY --from=web /src/web/dist/signin-csp.txt web/dist/signin-csp.txt
 
 # Declared here so that a new commit only reruns this step.
 ARG TARGETARCH

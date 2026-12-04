@@ -21,6 +21,12 @@
 			}
 		}
 	},
+	"overrides": [
+		{
+			"includes": ["signin/index.html"],
+			"linter": { "rules": { "a11y": { "noAutofocus": "off" } } }
+		}
+	],
 	"assist": {
 		"enabled": true
 	}

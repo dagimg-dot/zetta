@@ -45,7 +45,10 @@ pub fn refusal(req: *const Request, allowed_hosts: []const u8, path: []const u8)
     }
     const authority = host orelse return bad_host;
     if (!hostAllowed(authority, allowed_hosts)) return bad_host;
-    if (mem.startsWith(u8, path, "/api/") and !callerAllowed(origin, fetch_site, authority, allowed_hosts)) return bad_caller;
+    // A POST is the API or the sign-in form. Another site posting sign-ins through a visitor's
+    // browser could spend the guess limit and keep everyone out.
+    const guarded = mem.startsWith(u8, path, "/api/") or req.head.method == .POST;
+    if (guarded and !callerAllowed(origin, fetch_site, authority, allowed_hosts)) return bad_caller;
     return null;
 }
 
