@@ -175,6 +175,7 @@ const cases = [_]Case{
     .{ .name = "stored cells stop at max_bytes, keeping the row that crossed it, and the rest are still counted", .check = queryMaxBytes },
     .{ .name = "browse keeps to max_bytes too", .check = browseMaxBytes },
     .{ .name = "a write reports the rows it changed", .check = writeCounts },
+    .{ .name = "a write behind a comment or a WITH reports the rows it changed too", .check = writeCountsPastPrefix },
     .{ .name = "detail lists columns and the primary key", .check = detailColumns },
     .{ .name = "detail lists indexes, including a partial one and its predicate", .check = detailIndexes },
     .{ .name = "detail shows the outgoing foreign key and the incoming reference with CASCADE", .check = detailForeignKeys },
@@ -423,6 +424,20 @@ fn writeCounts(t: *Fixture) !void {
     try testing.expectEqual(0, res.columns.len);
     try testing.expectEqual(2, res.row_count);
     try testing.expect(std.mem.startsWith(u8, res.command, "UPDATE"));
+}
+
+fn writeCountsPastPrefix(t: *Fixture) !void {
+    const writes = [_][]const u8{
+        "-- a note\nupdate {s}.items set note = 'x'",
+        "/* a note */ update {s}.items set note = 'x'",
+        "with wanted(id) as (select 1 union all select 2 union all select 3) update {s}.items set note = 'update' where id in (select id from wanted)",
+    };
+    for (writes) |template| {
+        const res = try t.adapter.query(t.arena, try std.mem.replaceOwned(u8, t.arena, template, "{s}", t.schema), .{}, &t.diag);
+        errdefer std.debug.print("{s}\n", .{template});
+        try testing.expectEqual(3, res.row_count);
+        try testing.expectEqualStrings("UPDATE 3", res.command);
+    }
 }
 
 fn detailColumns(t: *Fixture) !void {

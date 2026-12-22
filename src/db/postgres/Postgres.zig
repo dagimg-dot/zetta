@@ -13,6 +13,7 @@ const settings_mod = @import("settings.zig");
 const sql = @import("sql.zig");
 const check = @import("check.zig");
 const builder = @import("../builder.zig");
+const statement = @import("../statement.zig");
 const dialect = @import("dialect.zig").dialect;
 
 const Postgres = @This();
@@ -654,36 +655,8 @@ fn query(ptr: *anyopaque, arena: Allocator, text: []const u8, options: types.Que
 /// DO and CALL can COMMIT and carry on in a new transaction, which reads
 /// default_transaction_read_only again after the statement may have turned it off.
 fn controlsTransactions(text: []const u8) bool {
-    const word = leadingWord(text);
+    const word = statement.leadingWord(text, .postgres);
     return std.ascii.eqlIgnoreCase(word, "do") or std.ascii.eqlIgnoreCase(word, "call");
-}
-
-/// The first word, past whitespace, empty statements and comments. As in Postgres, block comments
-/// nest and a line comment ends at a carriage return as well as a newline.
-fn leadingWord(text: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.ascii.isWhitespace(text[i]) or text[i] == ';') {
-            i += 1;
-        } else if (std.mem.startsWith(u8, text[i..], "--")) {
-            i = std.mem.indexOfAnyPos(u8, text, i, "\r\n") orelse text.len;
-        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
-            var depth: usize = 0;
-            while (i < text.len) {
-                if (std.mem.startsWith(u8, text[i..], "/*")) {
-                    depth += 1;
-                    i += 2;
-                } else if (std.mem.startsWith(u8, text[i..], "*/")) {
-                    depth -= 1;
-                    i += 2;
-                    if (depth == 0) break;
-                } else i += 1;
-            }
-        } else break;
-    }
-    var end = i;
-    while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '$')) end += 1;
-    return text[i..end];
 }
 
 fn isTrue(v: ?[]const u8) bool {

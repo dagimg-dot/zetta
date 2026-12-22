@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const c = @import("c.zig").c;
 const Diagnostic = @import("../Diagnostic.zig");
 const types = @import("../types.zig");
+const statement = @import("../statement.zig");
 const Error = types.Error;
 
 const Conn = @This();
@@ -265,11 +266,9 @@ fn collect(self: *Conn, arena: Allocator, stmt: *c.sqlite3_stmt, limits: types.L
             .command = if (stopped) "" else try std.fmt.allocPrint(arena, "SELECT {d}", .{total}),
         };
     }
-    const verb = try std.ascii.allocUpperString(arena, leadingKeyword(std.mem.span(c.sqlite3_sql(stmt))));
+    const verb = try std.ascii.allocUpperString(arena, verbOf(std.mem.span(c.sqlite3_sql(stmt))));
     const changes: u64 = @intCast(c.sqlite3_changes64(self.raw));
-    const counts_rows = for ([_][]const u8{ "INSERT", "UPDATE", "DELETE", "REPLACE" }) |v| {
-        if (std.mem.eql(u8, verb, v)) break true;
-    } else false;
+    const counts_rows = isRowVerb(verb);
     return .{
         .columns = cols,
         .rows = &.{},
@@ -313,11 +312,44 @@ fn storageClass(kind: c_int) []const u8 {
     };
 }
 
-fn leadingKeyword(sql: []const u8) []const u8 {
-    const start = std.mem.indexOfNone(u8, sql, " \t\r\n") orelse return "";
-    var end = start;
-    while (end < sql.len and std.ascii.isAlphabetic(sql[end])) end += 1;
-    return sql[start..end];
+/// What a statement does, as its first word or, past a WITH, the verb after the last table it
+/// defines: `with a as (...) update t ...` is an UPDATE.
+fn verbOf(sql: []const u8) []const u8 {
+    const first = statement.leadingWord(sql, .sqlite);
+    if (!std.ascii.eqlIgnoreCase(first, "with")) return first;
+    var i = @intFromPtr(first.ptr) - @intFromPtr(sql.ptr) + first.len;
+    var depth: usize = 0;
+    // Only a verb can follow the parenthesis that ends a table, unlike a table that is named like one.
+    var after_table = false;
+    while (i < sql.len) {
+        if (statement.skipBlank(sql, i, .sqlite)) |end| {
+            i = end;
+            continue;
+        }
+        const word = sql[i..statement.wordEnd(sql, i)];
+        if (depth == 0 and after_table and isRowVerb(word)) return word;
+        after_table = false;
+        switch (sql[i]) {
+            '(' => depth += 1,
+            ')' => {
+                depth -|= 1;
+                after_table = depth == 0;
+            },
+            // A doubled quote inside reads as the start of a second string, which ends the same way.
+            '\'', '"', '`' => |quote| i = std.mem.indexOfScalarPos(u8, sql, i + 1, quote) orelse return first,
+            '[' => i = std.mem.indexOfScalarPos(u8, sql, i + 1, ']') orelse return first,
+            else => {},
+        }
+        i += @max(word.len, 1);
+    }
+    return first;
+}
+
+/// Whether `verb` changes rows and so has a count of them.
+fn isRowVerb(verb: []const u8) bool {
+    return for ([_][]const u8{ "insert", "update", "delete", "replace" }) |v| {
+        if (std.ascii.eqlIgnoreCase(verb, v)) break true;
+    } else false;
 }
 
 /// Adds the line holding byte `at` of `sql` and a caret under it, the way libpq prints a
@@ -415,6 +447,10 @@ test "VACUUM works on a table with a generated column" {
     , null, null, null));
 }
 
-test "the leading keyword skips whitespace" {
-    try std.testing.expectEqualStrings("update", leadingKeyword("\n  update t set x = 1"));
+test "the verb of a statement is found past a WITH" {
+    try std.testing.expectEqualStrings("update", verbOf("-- a note\n update t set x = 1"));
+    try std.testing.expectEqualStrings("DELETE", verbOf("with a as (select 1) DELETE from t"));
+    try std.testing.expectEqualStrings("insert", verbOf("with recursive a(x) as (select ')' union select 1), b as (select 2) insert into t select * from a"));
+    try std.testing.expectEqualStrings("update", verbOf("with replace as (select \"delete\" from [a)b]), \"x\"\")\" as (select 1) /* ) insert */ update t set x = 1"));
+    try std.testing.expectEqualStrings("with", verbOf("with a as (select 1) select * from a"));
 }
