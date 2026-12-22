@@ -12,6 +12,7 @@ const conninfo = @import("conninfo.zig");
 const settings_mod = @import("settings.zig");
 const sql = @import("sql.zig");
 const check = @import("check.zig");
+const row = @import("../row.zig");
 const builder = @import("../builder.zig");
 const statement = @import("../statement.zig");
 const dialect = @import("dialect.zig").dialect;
@@ -125,10 +126,16 @@ fn info(ptr: *anyopaque) Adapter.Info {
     };
 }
 
-fn run(self: *Postgres, arena: Allocator, text: []const u8, params: ?[]const Conn.Param, max_rows: usize, diag: *Diagnostic) types.Error!types.ResultSet {
+/// Runs one catalog query and reads its rows as `T`.
+fn read(self: *Postgres, comptime T: type, arena: Allocator, text: []const u8, params: ?[]const Conn.Param, diag: *Diagnostic) types.Error![]T {
     const lease = try self.pool.acquire(diag);
     defer lease.release();
-    return lease.conn.conn.run(arena, text, params, max_rows, diag);
+    return readOn(&lease.conn.conn, T, arena, text, params, diag);
+}
+
+/// As `read`, on a connection already leased.
+fn readOn(conn: *Conn, comptime T: type, arena: Allocator, text: []const u8, params: ?[]const Conn.Param, diag: *Diagnostic) types.Error![]T {
+    return row.read(T, arena, try conn.run(arena, text, params, std.math.maxInt(usize), diag), diag);
 }
 
 /// How `runBudgeted` sends the text.
@@ -164,11 +171,8 @@ fn runBudgeted(self: *Postgres, arena: Allocator, text: []const u8, how: How, li
 
 fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diagnostic) types.Error!u64 {
     const self = from(ptr);
-    const exists = try self.run(arena, sql.relation_exists, &.{ req.table.schema, req.table.table }, 1, diag);
-    if (exists.rows.len == 0) {
-        diag.print("no table named {s}.{s}", .{ req.table.schema, req.table.table });
-        return error.NotFound;
-    }
+    const exists = try self.read(struct {}, arena, sql.relation_exists, &.{ req.table.schema, req.table.table }, diag);
+    if (exists.len == 0) return noTable(req.table, diag);
 
     const stmt = try builder.countStatement(arena, req, &dialect);
     // The extended protocol takes exactly one statement, so the filter cannot smuggle in another.
@@ -177,46 +181,43 @@ fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diag
     return builder.countFrom(try self.runBudgeted(arena, stmt.text, how, .{ .max_rows = 1 }, @max(req.budget_ms, 1), nonEmpty(req.filter), diag), diag);
 }
 
+fn noTable(table: types.TableRef, diag: *Diagnostic) types.Error {
+    diag.print("no table named {s}.{s}", .{ table.schema, table.table });
+    return error.NotFound;
+}
+
 fn catalog(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Error!types.Catalog {
     const self = from(ptr);
-    const res = try self.run(arena, sql.catalog, null, std.math.maxInt(usize), diag);
-
     var schemas: std.ArrayList(types.Schema) = .empty;
     var tables: std.ArrayList(types.Table) = .empty;
     var current: ?[]const u8 = null;
-    for (res.rows) |row| {
-        const schema = row[0].?;
-        if (current == null or !std.mem.eql(u8, current.?, schema)) {
+    for (try self.read(sql.CatalogTable, arena, sql.catalog, null, diag)) |t| {
+        if (current == null or !std.mem.eql(u8, current.?, t.schema)) {
             if (current) |name| try schemas.append(arena, .{ .name = name, .tables = try tables.toOwnedSlice(arena) });
-            current = schema;
+            current = t.schema;
         }
-        const name = row[1] orelse continue;
-        try tables.append(arena, .{
-            .name = name,
-            .kind = tableKind(row[2].?),
-            .approx_rows = if (row[3]) |v| std.fmt.parseInt(u64, v, 10) catch null else null,
-        });
+        try tables.append(arena, .{ .name = t.name orelse continue, .kind = tableKind(t.kind orelse continue), .approx_rows = t.approx_rows });
     }
     if (current) |name| try schemas.append(arena, .{ .name = name, .tables = try tables.toOwnedSlice(arena) });
     const out = try schemas.toOwnedSlice(arena);
 
     // Both queries sort by schema name, so each schema's functions are the next run of rows.
-    const fn_rows = (try self.run(arena, sql.catalog_functions, null, std.math.maxInt(usize), diag)).rows;
+    const all = try self.read(sql.CatalogFunction, arena, sql.catalog_functions, null, diag);
     var next: usize = 0;
     for (out) |*schema| {
         const first = next;
-        while (next < fn_rows.len and std.mem.eql(u8, fn_rows[next][0].?, schema.name)) next += 1;
+        while (next < all.len and std.mem.eql(u8, all[next].schema, schema.name)) next += 1;
         const functions = try arena.alloc(types.Function, next - first);
-        for (functions, fn_rows[first..next]) |*f, row| {
-            f.* = .{ .name = row[1].?, .kind = functionKind(row[2].?), .arguments = row[3].?, .returns = row[4] };
+        for (functions, all[first..next]) |*f, r| {
+            f.* = .{ .name = r.name, .kind = functionKind(r.kind), .arguments = r.arguments, .returns = r.returns };
         }
         schema.functions = functions;
     }
     return .{ .schemas = out };
 }
 
-fn tableKind(relkind: []const u8) types.TableKind {
-    return switch (relkind[0]) {
+fn tableKind(relkind: u8) types.TableKind {
+    return switch (relkind) {
         'v' => .view,
         'm' => .materialized_view,
         'f' => .foreign_table,
@@ -224,8 +225,8 @@ fn tableKind(relkind: []const u8) types.TableKind {
     };
 }
 
-fn functionKind(prokind: []const u8) types.FunctionKind {
-    return switch (prokind[0]) {
+fn functionKind(prokind: u8) types.FunctionKind {
+    return switch (prokind) {
         'p' => .procedure,
         'a' => .aggregate,
         'w' => .window,
@@ -234,78 +235,67 @@ fn functionKind(prokind: []const u8) types.FunctionKind {
 }
 
 fn listFunctions(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Error![]const types.Function {
-    const self = from(ptr);
-    const rows = (try self.run(arena, sql.callable_functions, null, std.math.maxInt(usize), diag)).rows;
+    const rows = try from(ptr).read(sql.CallableFunction, arena, sql.callable_functions, null, diag);
     const out = try arena.alloc(types.Function, rows.len);
-    for (out, rows) |*f, row| {
-        f.* = .{ .name = row[0].?, .kind = functionKind(row[1].?), .arguments = row[2].?, .returns = row[3] };
-    }
+    for (out, rows) |*f, r| f.* = .{ .name = r.name, .kind = functionKind(r.kind), .arguments = r.arguments, .returns = r.returns };
     return out;
 }
 
 fn function(ptr: *anyopaque, arena: Allocator, ref: types.FunctionRef, diag: *Diagnostic) types.Error!types.FunctionDetail {
-    const self = from(ptr);
-    const params: []const Conn.Param = &.{ ref.schema, ref.name, ref.arguments };
-    const res = try self.run(arena, sql.function_detail, params, 1, diag);
-    if (res.rows.len == 0) {
+    const rows = try from(ptr).read(sql.FunctionDetail, arena, sql.function_detail, &.{ ref.schema, ref.name, ref.arguments }, diag);
+    if (rows.len == 0) {
         diag.print("no function named {s}.{s}({s})", .{ ref.schema, ref.name, ref.arguments });
         return error.NotFound;
     }
-    const row = res.rows[0];
+    const f = rows[0];
     return .{
-        .schema = row[0].?,
-        .name = row[1].?,
-        .kind = functionKind(row[2].?),
-        .arguments = row[3].?,
-        .signature = row[4].?,
-        .returns = row[5],
-        .language = row[6].?,
-        .volatility = switch (row[7].?[0]) {
+        .schema = f.schema,
+        .name = f.name,
+        .kind = functionKind(f.kind),
+        .arguments = f.arguments,
+        .signature = f.signature,
+        .returns = f.returns,
+        .language = f.language,
+        .volatility = switch (f.volatility) {
             'i' => .immutable,
             's' => .stable,
             else => .@"volatile",
         },
-        .strict = isTrue(row[8]),
-        .security_definer = isTrue(row[9]),
-        .owner = row[10].?,
-        .comment = row[11],
-        .definition = row[12],
-        .call = row[13],
+        .strict = f.strict,
+        .security_definer = f.security_definer,
+        .owner = f.owner,
+        .comment = f.comment,
+        .definition = f.definition,
+        .call = f.call,
     };
 }
 
 fn columns(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error![]const types.Column {
-    const self = from(ptr);
-    const res = try self.run(arena, sql.columns, &.{ table.schema, table.table }, std.math.maxInt(usize), diag);
-    if (res.rows.len == 0) {
-        diag.print("no table named {s}.{s}", .{ table.schema, table.table });
-        return error.NotFound;
-    }
-    return columnsFrom(arena, res, diag);
+    const rows = try from(ptr).read(sql.Column, arena, sql.columns, &.{ table.schema, table.table }, diag);
+    if (rows.len == 0) return noTable(table, diag);
+    return columnsFrom(arena, rows);
 }
 
-fn columnsFrom(arena: Allocator, res: types.ResultSet, diag: *Diagnostic) types.Error![]types.Column {
-    const out = try arena.alloc(types.Column, res.rows.len);
-    for (out, res.rows) |*col, row| {
+fn columnsFrom(arena: Allocator, rows: []const sql.Column) Allocator.Error![]types.Column {
+    const out = try arena.alloc(types.Column, rows.len);
+    for (out, rows) |*col, r| {
         col.* = .{
-            .name = row[0].?,
-            .type_name = row[1].?,
-            .nullable = isTrue(row[2]),
-            .primary_key = isTrue(row[3]),
-            .default = row[4],
-            .comment = row[5],
-            .generated = computed(row[7], row[8]),
-            .allowed_values = if (row[9]) |labels| try nameList(arena, labels, diag) else null,
+            .name = r.name,
+            .type_name = r.type_name,
+            .nullable = r.nullable,
+            .primary_key = r.primary_key,
+            .default = r.default_value,
+            .comment = r.comment,
+            .generated = computed(r.identity, r.generated),
+            .allowed_values = r.enum_labels,
         };
     }
     return out;
 }
 
 /// From `attidentity` and `attgenerated`: a generated column, or an identity that is always filled in.
-fn computed(identity: ?[]const u8, generated: ?[]const u8) bool {
-    const id: []const u8 = identity orelse "";
-    const gen: []const u8 = generated orelse "";
-    return gen.len > 0 or (id.len > 0 and id[0] == 'a');
+fn computed(identity: ?u8, generated: ?u8) bool {
+    return generated != null or identity == 'a';
 }
 
 fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error!types.TableDetail {
@@ -314,29 +304,58 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
     defer lease.release();
     const conn = &lease.conn.conn;
     const params: []const Conn.Param = &.{ table.schema, table.table };
-    const all = std.math.maxInt(usize);
 
-    // Catalog reads never open a transaction, so the lease needs no rollback guard.
-    const head_res = try conn.run(arena, sql.detail_table, params, all, diag);
-    if (head_res.rows.len == 0) {
-        diag.print("no table named {s}.{s}", .{ table.schema, table.table });
-        return error.NotFound;
-    }
-    const head = head_res.rows[0];
-    const kind = tableKind(head[2].?);
+    const heads = try readOn(conn, sql.DetailTable, arena, sql.detail_table, params, diag);
+    if (heads.len == 0) return noTable(table, diag);
+    const head = heads[0];
+    const column_rows = try readOn(conn, sql.Column, arena, sql.columns, params, diag);
+    const constraint_rows = try readOn(conn, sql.Constraint, arena, sql.detail_constraints, params, diag);
+    const index_rows = try readOn(conn, sql.Index, arena, sql.detail_indexes, params, diag);
+    const foreign_keys = try readOn(conn, sql.Reference, arena, sql.detail_foreign_keys, params, diag);
+    const referenced_by = try readOn(conn, sql.Reference, arena, sql.detail_referenced_by, params, diag);
+    const trigger_rows = try readOn(conn, sql.Trigger, arena, sql.detail_triggers, params, diag);
 
-    const col_res = try conn.run(arena, sql.columns, params, all, diag);
-    const cols = try columnsFrom(arena, col_res, diag);
+    const cols = try columnsFrom(arena, column_rows);
+    const constraints = try constraintsFrom(arena, constraint_rows);
+    try applyChecks(arena, cols, constraints);
+    const triggers = try triggersFrom(arena, trigger_rows);
 
-    const con_res = try conn.run(arena, sql.detail_constraints, params, all, diag);
-    const constraints = try arena.alloc(types.Constraint, con_res.rows.len);
-    for (constraints, con_res.rows) |*con, row| {
-        con.* = .{
-            .name = row[0].?,
-            .kind = constraintKind(row[1].?),
-            .definition = row[2].?,
-            .columns = try nameList(arena, row[3], diag),
-        };
+    return .{
+        .schema = head.schema,
+        .name = head.name,
+        .kind = tableKind(head.kind),
+        .approx_rows = head.approx_rows,
+        .size_bytes = if (head.total_bytes) |total| .{
+            .total = total,
+            .table = head.table_bytes orelse 0,
+            .indexes = head.index_bytes orelse 0,
+        } else null,
+        .comment = head.comment,
+        .columns = cols,
+        .constraints = constraints,
+        .indexes = try indexesFrom(arena, index_rows),
+        .foreign_keys = try foreignKeysFrom(arena, foreign_keys),
+        .referenced_by = try referencesFrom(arena, referenced_by),
+        .triggers = triggers,
+        .ddl = try ddl(arena, .{
+            .head = head,
+            .columns = column_rows,
+            .constraints = constraint_rows,
+            .indexes = index_rows,
+            .triggers = triggers,
+        }),
+    };
+}
+
+fn constraintsFrom(arena: Allocator, rows: []const sql.Constraint) Allocator.Error![]types.Constraint {
+    const out = try arena.alloc(types.Constraint, rows.len);
+    for (out, rows) |*con, r| con.* = .{ .name = r.name, .kind = constraintKind(r.kind), .definition = r.definition, .columns = r.columns };
+    return out;
+}
+
+/// Narrows each column's allowed values to those its CHECK constraints list.
+fn applyChecks(arena: Allocator, cols: []types.Column, constraints: []const types.Constraint) Allocator.Error!void {
+    for (constraints) |con| {
         if (con.kind != .check or con.columns.len != 1) continue;
         const values = try check.allowedValues(arena, con.definition, con.columns[0]) orelse continue;
         for (cols) |*col| {
@@ -345,121 +364,78 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
             col.allowed_values = try types.sharedValues(arena, col.allowed_values, values);
         }
     }
+}
 
-    const fk_res = try conn.run(arena, sql.detail_foreign_keys, params, all, diag);
-    const fks = try arena.alloc(types.ForeignKey, fk_res.rows.len);
-    for (fks, fk_res.rows) |*fk, row| {
+fn foreignKeysFrom(arena: Allocator, rows: []const sql.Reference) Allocator.Error![]types.ForeignKey {
+    const out = try arena.alloc(types.ForeignKey, rows.len);
+    for (out, rows) |*fk, r| {
         fk.* = .{
-            .name = row[0].?,
-            .ref_schema = row[1].?,
-            .ref_table = row[2].?,
-            .columns = try nameList(arena, row[3], diag),
-            .ref_columns = try nameList(arena, row[4], diag),
-            .on_update = fkAction(row[5].?),
-            .on_delete = fkAction(row[6].?),
+            .name = r.name,
+            .columns = r.columns,
+            .ref_schema = r.schema,
+            .ref_table = r.table_name,
+            .ref_columns = r.ref_columns,
+            .on_update = fkAction(r.on_update),
+            .on_delete = fkAction(r.on_delete),
         };
     }
+    return out;
+}
 
-    const ref_res = try conn.run(arena, sql.detail_referenced_by, params, all, diag);
-    const refs = try arena.alloc(types.Reference, ref_res.rows.len);
-    for (refs, ref_res.rows) |*ref, row| {
+fn referencesFrom(arena: Allocator, rows: []const sql.Reference) Allocator.Error![]types.Reference {
+    const out = try arena.alloc(types.Reference, rows.len);
+    for (out, rows) |*ref, r| {
         ref.* = .{
-            .name = row[0].?,
-            .schema = row[1].?,
-            .table = row[2].?,
-            .columns = try nameList(arena, row[3], diag),
-            .ref_columns = try nameList(arena, row[4], diag),
-            .on_update = fkAction(row[5].?),
-            .on_delete = fkAction(row[6].?),
+            .name = r.name,
+            .schema = r.schema,
+            .table = r.table_name,
+            .columns = r.columns,
+            .ref_columns = r.ref_columns,
+            .on_update = fkAction(r.on_update),
+            .on_delete = fkAction(r.on_delete),
         };
     }
+    return out;
+}
 
-    const idx_res = try conn.run(arena, sql.detail_indexes, params, all, diag);
-    const indexes = try arena.alloc(types.Index, idx_res.rows.len);
-    for (indexes, idx_res.rows) |*idx, row| {
+fn indexesFrom(arena: Allocator, rows: []const sql.Index) Allocator.Error![]types.Index {
+    const out = try arena.alloc(types.Index, rows.len);
+    for (out, rows) |*idx, r| {
         idx.* = .{
-            .name = row[0].?,
-            .unique = isTrue(row[1]),
-            .primary = isTrue(row[2]),
-            .method = row[3].?,
-            .predicate = row[4],
-            .definition = row[5],
-            .size_bytes = parseCount(row[6]),
-            .scans = parseCount(row[7]),
-            .columns = try nameList(arena, row[8], diag),
+            .name = r.name,
+            .columns = r.columns,
+            .unique = r.is_unique,
+            .primary = r.is_primary,
+            .method = r.method,
+            .predicate = r.predicate,
+            .definition = r.definition,
+            .size_bytes = r.size_bytes,
+            .scans = r.scans,
         };
     }
+    return out;
+}
 
-    const trg_res = try conn.run(arena, sql.detail_triggers, params, all, diag);
-    const triggers = try arena.alloc(types.Trigger, trg_res.rows.len);
-    for (triggers, trg_res.rows) |*trg, row| {
-        const tgtype = std.fmt.parseInt(u16, row[1].?, 10) catch {
-            diag.print("unreadable tgtype {s} on trigger {s}", .{ row[1].?, row[0].? });
-            return error.QueryFailed;
-        };
-        trg.* = .{
-            .name = row[0].?,
-            .timing = if (tgtype & 2 != 0) .before else if (tgtype & 64 != 0) .instead_of else .after,
-            .events = try triggerEvents(arena, tgtype),
-            .level = if (tgtype & 1 != 0) .row else .statement,
-            .function = row[2],
-            .definition = row[3].?,
-            .enabled = isTrue(row[4]),
+/// Decodes `pg_trigger.tgtype`, whose bits hold the timing, the events and the level.
+fn triggersFrom(arena: Allocator, rows: []const sql.Trigger) Allocator.Error![]types.Trigger {
+    const out = try arena.alloc(types.Trigger, rows.len);
+    for (out, rows) |*trigger, r| {
+        const bits = r.type_bits;
+        trigger.* = .{
+            .name = r.name,
+            .timing = if (bits & 2 != 0) .before else if (bits & 64 != 0) .instead_of else .after,
+            .events = try triggerEvents(arena, bits),
+            .level = if (bits & 1 != 0) .row else .statement,
+            .function = r.function,
+            .definition = r.definition,
+            .enabled = r.enabled,
         };
     }
-
-    const sizes: ?types.Sizes = if (parseCount(head[4])) |total| .{
-        .total = total,
-        .table = parseCount(head[5]) orelse 0,
-        .indexes = parseCount(head[6]) orelse 0,
-    } else null;
-
-    return .{
-        .schema = head[0].?,
-        .name = head[1].?,
-        .kind = kind,
-        .approx_rows = parseCount(head[3]),
-        .size_bytes = sizes,
-        .comment = head[7],
-        .columns = cols,
-        .constraints = constraints,
-        .indexes = indexes,
-        .foreign_keys = fks,
-        .referenced_by = refs,
-        .triggers = triggers,
-        .ddl = try ddl(arena, .{
-            .relkind = head[2].?[0],
-            .qualified = head[9].?,
-            .view_def = head[8],
-            .partition_key = head[10],
-            .comment = head[7],
-            .columns = col_res.rows,
-            .constraints = con_res.rows,
-            .indexes = idx_res.rows,
-            .triggers = triggers,
-        }),
-    };
+    return out;
 }
 
-/// Counts and sizes are bigint or null; anything unparseable is reported as unknown.
-fn parseCount(v: ?[]const u8) ?u64 {
-    return if (v) |s| std.fmt.parseInt(u64, s, 10) catch null else null;
-}
-
-/// Name lists arrive as `json_agg(...)::text`.
-fn nameList(arena: Allocator, text: ?[]const u8, diag: *Diagnostic) types.Error![]const []const u8 {
-    const t = text orelse return &.{};
-    return std.json.parseFromSliceLeaky([]const []const u8, arena, t, .{}) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => {
-            diag.print("unreadable name list from the catalog ({s}): {s}", .{ @errorName(err), t });
-            return error.QueryFailed;
-        },
-    };
-}
-
-fn constraintKind(contype: []const u8) types.ConstraintKind {
-    return switch (contype[0]) {
+fn constraintKind(contype: u8) types.ConstraintKind {
+    return switch (contype) {
         'p' => .primary_key,
         'u' => .unique,
         'f' => .foreign_key,
@@ -468,8 +444,8 @@ fn constraintKind(contype: []const u8) types.ConstraintKind {
     };
 }
 
-fn fkAction(code: []const u8) types.FkAction {
-    return switch (code[0]) {
+fn fkAction(code: u8) types.FkAction {
+    return switch (code) {
         'r' => .restrict,
         'c' => .cascade,
         'n' => .set_null,
@@ -487,20 +463,13 @@ fn triggerEvents(arena: Allocator, tgtype: u16) Allocator.Error![]const types.Tr
 }
 
 const DdlInput = struct {
-    relkind: u8,
-    /// `schema.name`, quoted where Postgres needs it.
-    qualified: []const u8,
-    view_def: ?[]const u8,
-    partition_key: ?[]const u8,
-    comment: ?[]const u8,
-    /// Rows of `sql.columns`, `sql.detail_constraints` and `sql.detail_indexes`.
-    columns: []const types.Row,
-    constraints: []const types.Row,
-    indexes: []const types.Row,
+    head: sql.DetailTable,
+    columns: []const sql.Column,
+    constraints: []const sql.Constraint,
+    indexes: []const sql.Index,
     triggers: []const types.Trigger,
 };
 
-/// Rebuilds the creating statements from the catalog, the way the contract in docs/API.md describes.
 fn ddl(arena: Allocator, in: DdlInput) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     writeDdl(&out.writer, in) catch return error.OutOfMemory;
@@ -508,74 +477,81 @@ fn ddl(arena: Allocator, in: DdlInput) Allocator.Error![]const u8 {
 }
 
 fn writeDdl(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
-    switch (in.relkind) {
-        'v', 'm' => {
-            const def = std.mem.trim(u8, in.view_def orelse "", " \t\r\n;");
-            try w.print("CREATE {s}VIEW {s} AS\n{s};", .{ if (in.relkind == 'm') "MATERIALIZED " else "", in.qualified, def });
-        },
-        else => {
-            try w.print("CREATE {s}TABLE {s} (", .{ if (in.relkind == 'f') "FOREIGN " else "", in.qualified });
-            var first = true;
-            for (in.columns) |row| {
-                try w.writeAll(if (first) "\n  " else ",\n  ");
-                first = false;
-                try w.print("{s} {s}", .{ row[6].?, row[1].? });
-                const identity = row[7] orelse "";
-                const generated = row[8] orelse "";
-                if (generated.len > 0 and row[4] != null) {
-                    try w.print(" GENERATED ALWAYS AS ({s}) {s}", .{ row[4].?, if (generated[0] == 'v') "VIRTUAL" else "STORED" });
-                } else if (identity.len > 0) {
-                    try w.print(" GENERATED {s} AS IDENTITY", .{if (identity[0] == 'a') "ALWAYS" else "BY DEFAULT"});
-                } else if (row[4]) |default| {
-                    try w.print(" DEFAULT {s}", .{default});
-                }
-                if (!isTrue(row[2])) try w.writeAll(" NOT NULL");
-            }
-            for (in.constraints) |row| {
-                try w.writeAll(if (first) "\n  " else ",\n  ");
-                first = false;
-                try w.print("CONSTRAINT {s} {s}", .{ row[4].?, row[2].? });
-            }
-            try w.writeAll("\n)");
-            if (in.partition_key) |key| try w.print(" PARTITION BY {s}", .{key});
-            try w.writeAll(";");
-        },
+    switch (in.head.kind) {
+        'v', 'm' => try writeView(w, in.head),
+        else => try writeTable(w, in),
     }
 
     var gap = true;
-    for (in.indexes) |row| {
-        if (isTrue(row[9])) continue;
-        try w.writeAll(if (gap) "\n\n" else "\n");
-        gap = false;
-        try w.print("{s};", .{row[5].?});
+    for (in.indexes) |idx| {
+        // Its constraint, already in the table, creates it.
+        if (idx.owned_by_constraint) continue;
+        try startStatement(w, &gap);
+        try w.print("{s};", .{idx.definition});
     }
     gap = true;
     for (in.triggers) |t| {
-        try w.writeAll(if (gap) "\n\n" else "\n");
-        gap = false;
+        try startStatement(w, &gap);
         try w.print("{s};", .{t.definition});
     }
+    try writeComments(w, in);
+}
 
-    gap = true;
-    const object = switch (in.relkind) {
-        'v' => "VIEW",
-        'm' => "MATERIALIZED VIEW",
-        'f' => "FOREIGN TABLE",
-        else => "TABLE",
-    };
-    if (in.comment) |text| {
-        try w.print("\n\nCOMMENT ON {s} {s} IS ", .{ object, in.qualified });
-        try builder.writeSingleQuoted(w, text);
-        try w.writeAll(";");
-        gap = false;
+/// A blank line before the first statement of a group, a line break before the others.
+fn startStatement(w: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
+    try w.writeAll(if (first.*) "\n\n" else "\n");
+    first.* = false;
+}
+
+fn writeView(w: *std.Io.Writer, head: sql.DetailTable) std.Io.Writer.Error!void {
+    const definition = std.mem.trim(u8, head.view_definition orelse "", " \t\r\n;");
+    try w.print("CREATE {s}VIEW {s} AS\n{s};", .{ if (head.kind == 'm') "MATERIALIZED " else "", head.qualified_name, definition });
+}
+
+fn writeTable(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
+    try w.print("CREATE {s}TABLE {s} (", .{ if (in.head.kind == 'f') "FOREIGN " else "", in.head.qualified_name });
+    var separator: []const u8 = "\n  ";
+    for (in.columns) |col| {
+        try w.print("{s}{s} {s}", .{ separator, col.quoted_name, col.type_name });
+        separator = ",\n  ";
+        if (col.generated != null and col.default_value != null) {
+            try w.print(" GENERATED ALWAYS AS ({s}) {s}", .{ col.default_value.?, if (col.generated == 'v') "VIRTUAL" else "STORED" });
+        } else if (col.identity) |identity| {
+            try w.print(" GENERATED {s} AS IDENTITY", .{if (identity == 'a') "ALWAYS" else "BY DEFAULT"});
+        } else if (col.default_value) |default| {
+            try w.print(" DEFAULT {s}", .{default});
+        }
+        if (!col.nullable) try w.writeAll(" NOT NULL");
     }
-    for (in.columns) |row| {
-        const text = row[5] orelse continue;
-        try w.writeAll(if (gap) "\n\n" else "\n");
-        gap = false;
-        try w.print("COMMENT ON COLUMN {s}.{s} IS ", .{ in.qualified, row[6].? });
-        try builder.writeSingleQuoted(w, text);
-        try w.writeAll(";");
+    for (in.constraints) |con| {
+        try w.print("{s}CONSTRAINT {s} {s}", .{ separator, con.quoted_name, con.definition });
+        separator = ",\n  ";
+    }
+    try w.writeAll("\n)");
+    if (in.head.partition_key) |key| try w.print(" PARTITION BY {s}", .{key});
+    try w.writeByte(';');
+}
+
+fn writeComments(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
+    var gap = true;
+    if (in.head.comment) |comment| {
+        try startStatement(w, &gap);
+        const object = switch (in.head.kind) {
+            'v' => "VIEW",
+            'm' => "MATERIALIZED VIEW",
+            'f' => "FOREIGN TABLE",
+            else => "TABLE",
+        };
+        try w.print("COMMENT ON {s} {s} IS ", .{ object, in.head.qualified_name });
+        try builder.writeSingleQuoted(w, comment);
+        try w.writeByte(';');
+    }
+    for (in.columns) |col| {
+        const comment = col.comment orelse continue;
+        try startStatement(w, &gap);
+        try w.print("COMMENT ON COLUMN {s}.{s} IS ", .{ in.head.qualified_name, col.quoted_name });
+        try builder.writeSingleQuoted(w, comment);
+        try w.writeByte(';');
     }
 }
 
@@ -619,16 +595,11 @@ fn controlsTransactions(text: []const u8) bool {
     return std.ascii.eqlIgnoreCase(word, "do") or std.ascii.eqlIgnoreCase(word, "call");
 }
 
-fn isTrue(v: ?[]const u8) bool {
-    return if (v) |s| s.len > 0 and s[0] == 't' else false;
-}
-
 test "only a column the database always fills in counts as generated" {
-    try std.testing.expect(computed("", "s"));
-    try std.testing.expect(computed("", "v"));
-    try std.testing.expect(computed("a", ""));
-    try std.testing.expect(!computed("d", ""));
-    try std.testing.expect(!computed("", ""));
+    try std.testing.expect(computed(null, 's'));
+    try std.testing.expect(computed(null, 'v'));
+    try std.testing.expect(computed('a', null));
+    try std.testing.expect(!computed('d', null));
     try std.testing.expect(!computed(null, null));
 }
 

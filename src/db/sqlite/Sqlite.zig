@@ -10,6 +10,7 @@ const Pool = @import("../pool.zig").Pool;
 const Conn = @import("Conn.zig");
 const parse = @import("parse.zig");
 const builder = @import("../builder.zig");
+const row = @import("../row.zig");
 const dialect = @import("dialect.zig").dialect;
 
 const Sqlite = @This();
@@ -24,9 +25,22 @@ read_only: bool,
 const schemas_sql = "select name from pragma_database_list order by seq";
 /// `table_xinfo` lists generated columns too (hidden 2 and 3); hidden 1 is a virtual table's own.
 const columns_sql =
-    \\select name, type, "notnull", pk, dflt_value, hidden in (2, 3)
+    \\select name, type as type_name, "notnull" as not_null, pk as key_position, dflt_value as default_value,
+    \\       hidden in (2, 3) as generated
     \\from pragma_table_xinfo(?1, ?2) where hidden <> 1
 ;
+
+const ColumnRow = struct {
+    name: []const u8,
+    type_name: ?[]const u8,
+    not_null: bool,
+    /// From 1 for a column of the primary key, 0 for any other.
+    key_position: u64,
+    default_value: ?[]const u8,
+    generated: bool,
+};
+
+const NameRow = struct { name: []const u8 };
 
 pub const Target = struct {
     path: []const u8,
@@ -105,32 +119,34 @@ fn info(ptr: *anyopaque) Adapter.Info {
     };
 }
 
+/// Runs one catalog query and reads its rows as `T`.
+fn read(conn: *Conn, comptime T: type, arena: Allocator, text: [:0]const u8, params: []const []const u8, diag: *Diagnostic) types.Error![]T {
+    return row.read(T, arena, try conn.runBound(arena, text, params, diag), diag);
+}
+
 fn catalog(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Error!types.Catalog {
     const self = from(ptr);
     const lease = try self.pool.acquire(diag);
     defer lease.release();
 
-    const names = try lease.conn.runAll(arena, schemas_sql, .{}, diag);
-    const schemas = try arena.alloc(types.Schema, names.rows.len);
-    for (schemas, names.rows) |*schema, row| {
-        const name = row[0].?;
-        const text = try std.fmt.allocPrint(arena,
+    const names = try read(lease.conn, NameRow, arena, schemas_sql, &.{}, diag);
+    const schemas = try arena.alloc(types.Schema, names.len);
+    for (schemas, names) |*schema, s| {
+        const text = try withSchema(arena,
             \\select name, type from {s}.sqlite_schema
             \\where type in ('table', 'view') and name not like 'sqlite\_%' escape '\'
             \\order by name
-        , .{try builder.doubleQuoted(arena, name)});
-        const res = try lease.conn.runAll(arena, text, .{}, diag);
-        const tables = try arena.alloc(types.Table, res.rows.len);
-        for (tables, res.rows) |*table, t| {
-            table.* = .{
-                .name = t[0].?,
-                .kind = if (std.mem.eql(u8, t[1].?, "view")) .view else .table,
-                .approx_rows = null,
-            };
-        }
-        schema.* = .{ .name = name, .tables = tables };
+        , try builder.doubleQuoted(arena, s.name));
+        const rows = try read(lease.conn, struct { name: []const u8, type: []const u8 }, arena, text, &.{}, diag);
+        const tables = try arena.alloc(types.Table, rows.len);
+        for (tables, rows) |*table, t| table.* = .{ .name = t.name, .kind = tableKind(t.type), .approx_rows = null };
+        schema.* = .{ .name = s.name, .tables = tables };
     }
     return .{ .schemas = schemas };
+}
+
+fn tableKind(name: []const u8) types.TableKind {
+    return if (std.mem.eql(u8, name, "view")) .view else .table;
 }
 
 fn columns(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error![]const types.Column {
@@ -138,24 +154,21 @@ fn columns(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diag
     const lease = try self.pool.acquire(diag);
     defer lease.release();
 
-    const res = try lease.conn.runBound(arena, columns_sql, &.{ table.table, table.schema }, diag);
-    if (res.rows.len == 0) {
-        diag.print("no table named {s}.{s}", .{ table.schema, table.table });
-        return error.NotFound;
-    }
-    return columnsFrom(arena, res);
+    const rows = try read(lease.conn, ColumnRow, arena, columns_sql, &.{ table.table, table.schema }, diag);
+    if (rows.len == 0) return notFound(table, diag);
+    return columnsFrom(arena, rows);
 }
 
-fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.Column {
-    const out = try arena.alloc(types.Column, res.rows.len);
-    for (out, res.rows) |*col, row| {
+fn columnsFrom(arena: Allocator, rows: []const ColumnRow) Allocator.Error![]types.Column {
+    const out = try arena.alloc(types.Column, rows.len);
+    for (out, rows) |*col, r| {
         col.* = .{
-            .name = row[0].?,
-            .type_name = try std.ascii.allocLowerString(arena, row[1] orelse ""),
-            .nullable = std.mem.eql(u8, row[2].?, "0"),
-            .primary_key = !std.mem.eql(u8, row[3].?, "0"),
-            .default = row[4],
-            .generated = !std.mem.eql(u8, row[5].?, "0"),
+            .name = r.name,
+            .type_name = try std.ascii.allocLowerString(arena, r.type_name orelse ""),
+            .nullable = !r.not_null,
+            .primary_key = r.key_position > 0,
+            .default = r.default_value,
+            .generated = r.generated,
         };
     }
     return out;
@@ -164,8 +177,8 @@ fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.C
 /// SQL cannot define a function in SQLite; the only ones are built in or registered from C.
 /// SQLite names no parameters, so each shows as a placeholder. Any negative narg means variable.
 const functions_sql =
-    \\select distinct name, type,
-    \\       case when narg < 0 then '...' else substr('?, ?, ?, ?, ?, ?, ?, ?', 1, max(narg * 3 - 2, 0)) end,
+    \\select distinct name, type as kind,
+    \\       case when narg < 0 then '...' else substr('?, ?, ?, ?, ?, ?, ?, ?', 1, max(narg * 3 - 2, 0)) end as arguments,
     \\       narg
     \\from pragma_function_list
     \\where name glob '[a-zA-Z_]*'
@@ -176,15 +189,15 @@ fn listFunctions(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Err
     const self = from(ptr);
     const lease = try self.pool.acquire(diag);
     defer lease.release();
-    const rows = (try lease.conn.runAll(arena, functions_sql, .{}, diag)).rows;
+    const rows = try read(lease.conn, struct { name: []const u8, kind: u8, arguments: []const u8 }, arena, functions_sql, &.{}, diag);
     const out = try arena.alloc(types.Function, rows.len);
-    for (out, rows) |*f, row| {
-        const kind: types.FunctionKind = switch (row[1].?[0]) {
+    for (out, rows) |*f, r| {
+        const kind: types.FunctionKind = switch (r.kind) {
             'a' => .aggregate,
             'w' => .window,
             else => .function,
         };
-        f.* = .{ .name = row[0].?, .kind = kind, .arguments = row[2].?, .returns = null };
+        f.* = .{ .name = r.name, .kind = kind, .arguments = r.arguments, .returns = null };
     }
     return out;
 }
@@ -216,23 +229,17 @@ const Found = struct {
 
 fn lookup(conn: *Conn, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error!Found {
     // An unknown schema would make `schema.sqlite_schema` an error instead of an empty result.
-    const known = try conn.runBound(arena, "select name from pragma_database_list where name = ?1 collate nocase", &.{table.schema}, diag);
-    if (known.rows.len == 0) return notFound(table, diag);
-    const schema = known.rows[0][0].?;
+    const known = try read(conn, NameRow, arena, "select name from pragma_database_list where name = ?1 collate nocase", &.{table.schema}, diag);
+    if (known.len == 0) return notFound(table, diag);
+    const schema = known[0].name;
     const q = try builder.doubleQuoted(arena, schema);
 
-    const head = try conn.runBound(arena, try withSchema(arena,
+    const heads = try read(conn, struct { name: []const u8, type: []const u8, sql: ?[]const u8 }, arena, try withSchema(arena,
         \\select name, type, sql from {s}.sqlite_schema
         \\where type in ('table', 'view') and name = ?1 collate nocase
     , q), &.{table.table}, diag);
-    if (head.rows.len == 0) return notFound(table, diag);
-    return .{
-        .schema = schema,
-        .q = q,
-        .name = head.rows[0][0].?,
-        .kind = if (std.mem.eql(u8, head.rows[0][1].?, "view")) .view else .table,
-        .sql = head.rows[0][2],
-    };
+    if (heads.len == 0) return notFound(table, diag);
+    return .{ .schema = schema, .q = q, .name = heads[0].name, .kind = tableKind(heads[0].type), .sql = heads[0].sql };
 }
 
 fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diagnostic) types.Error!u64 {
@@ -267,36 +274,17 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
     const name = found.name;
     const kind = found.kind;
 
-    const col_res = try conn.runBound(arena, columns_sql, &.{ name, schema }, diag);
-    const cols = try columnsFrom(arena, col_res);
+    const column_rows = try read(conn, ColumnRow, arena, columns_sql, &.{ name, schema }, diag);
+    const cols = try columnsFrom(arena, column_rows);
     if (found.sql) |text| {
         for (cols) |*col| col.allowed_values = try parse.allowedValues(arena, text, col.name, col.type_name.len > 0);
     }
-    const pk = try primaryKey(arena, col_res);
+    const pk = try primaryKey(arena, column_rows);
 
     const indexes = try readIndexes(conn, arena, name, schema, q, diag);
     const fks = try readForeignKeys(conn, arena, name, schema, diag);
     const refs = try readReferences(conn, arena, name, schema, q, pk, diag);
-    const trig_res = try conn.runBound(arena, try withSchema(arena,
-        \\select name, sql from {s}.sqlite_schema
-        \\where type = 'trigger' and tbl_name = ?1 collate nocase order by name
-    , q), &.{name}, diag);
-    const triggers = try arena.alloc(types.Trigger, trig_res.rows.len);
-    for (triggers, trig_res.rows) |*t, row| {
-        const sql = row[1] orelse "";
-        // SQLite parsed this text when it stored it, so a miss means a form the parser
-        // does not know yet; the trigger is still listed with its definition.
-        const h = parse.triggerHead(sql);
-        t.* = .{
-            .name = row[0].?,
-            .timing = if (h) |x| x.timing else .before,
-            .events = if (h) |x| try arena.dupe(types.TriggerEvent, &.{x.event}) else &.{},
-            .level = .row,
-            .function = null,
-            .definition = sql,
-            .enabled = true,
-        };
-    }
+    const triggers = try readTriggers(conn, arena, name, q, diag);
 
     var ddl: std.ArrayList(u8) = .empty;
     try ddl.appendSlice(arena, found.sql orelse "");
@@ -321,44 +309,72 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
     };
 }
 
-/// Primary-key columns in key order, from `pragma_table_info` rows.
-fn primaryKey(arena: Allocator, col_res: types.ResultSet) Allocator.Error![]const []const u8 {
+fn readTriggers(conn: *Conn, arena: Allocator, table: []const u8, q: []const u8, diag: *Diagnostic) types.Error![]types.Trigger {
+    const rows = try read(conn, struct { name: []const u8, sql: ?[]const u8 }, arena, try withSchema(arena,
+        \\select name, sql from {s}.sqlite_schema
+        \\where type = 'trigger' and tbl_name = ?1 collate nocase order by name
+    , q), &.{table}, diag);
+    const out = try arena.alloc(types.Trigger, rows.len);
+    for (out, rows) |*t, r| {
+        const sql = r.sql orelse "";
+        // SQLite parsed this text when it stored it, so a miss means a form the parser
+        // does not know yet; the trigger is still listed with its definition.
+        const h = parse.triggerHead(sql);
+        t.* = .{
+            .name = r.name,
+            .timing = if (h) |x| x.timing else .before,
+            .events = if (h) |x| try arena.dupe(types.TriggerEvent, &.{x.event}) else &.{},
+            .level = .row,
+            .function = null,
+            .definition = sql,
+            .enabled = true,
+        };
+    }
+    return out;
+}
+
+/// Primary-key columns in key order.
+fn primaryKey(arena: Allocator, cols: []const ColumnRow) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    var ord: usize = 1;
-    while (ord <= col_res.rows.len) : (ord += 1) {
-        for (col_res.rows) |row| {
-            // `pk` is always an integer; treating anything else as "not in the key" is the safe reading.
-            const n = std.fmt.parseInt(usize, row[3].?, 10) catch 0;
-            if (n == ord) try out.append(arena, row[0].?);
-        }
+    for (1..cols.len + 1) |position| {
+        for (cols) |col| if (col.key_position == position) try out.append(arena, col.name);
     }
     return out.items;
 }
 
+const IndexRow = struct {
+    name: []const u8,
+    is_unique: bool,
+    /// `pk` for the primary key's, `u` for a UNIQUE clause's, `c` for CREATE INDEX.
+    origin: []const u8,
+    partial: bool,
+    /// Null for an index SQLite made itself.
+    sql: ?[]const u8,
+};
+
 fn readIndexes(conn: *Conn, arena: Allocator, table: []const u8, schema: []const u8, q: []const u8, diag: *Diagnostic) types.Error![]types.Index {
-    const list = try conn.runBound(arena, try withSchema(arena,
-        \\select il.name, il."unique", il.origin, il.partial, m.sql
+    const rows = try read(conn, IndexRow, arena, try withSchema(arena,
+        \\select il.name, il."unique" as is_unique, il.origin, il.partial, m.sql
         \\from pragma_index_list(?1, ?2) il
         \\left join {s}.sqlite_schema m on m.type = 'index' and m.name = il.name
         \\order by il.origin = 'pk' desc, il.name
     , q), &.{ table, schema }, diag);
-    const out = try arena.alloc(types.Index, list.rows.len);
-    for (out, list.rows) |*idx, row| {
-        const index_name = row[0].?;
-        const sql = row[4];
-        const keys = try conn.runBound(arena, "select seqno, name from pragma_index_info(?1, ?2) order by seqno", &.{ index_name, schema }, diag);
-        const names = try arena.alloc([]const u8, keys.rows.len);
-        for (names, keys.rows, 0..) |*n, key, k| {
-            n.* = key[1] orelse if (sql) |s| parse.indexKey(s, k) orelse "?" else "?";
+    const out = try arena.alloc(types.Index, rows.len);
+    for (out, rows) |*idx, r| {
+        // An expression has no name here, only in the index's SQL.
+        const keys = try read(conn, struct { name: ?[]const u8 }, arena, "select name from pragma_index_info(?1, ?2) order by seqno", &.{ r.name, schema }, diag);
+        const names = try arena.alloc([]const u8, keys.len);
+        for (names, keys, 0..) |*n, key, k| {
+            n.* = key.name orelse if (r.sql) |s| parse.indexKey(s, k) orelse "?" else "?";
         }
         idx.* = .{
-            .name = index_name,
+            .name = r.name,
             .columns = names,
-            .unique = std.mem.eql(u8, row[1].?, "1"),
-            .primary = std.mem.eql(u8, row[2].?, "pk"),
+            .unique = r.is_unique,
+            .primary = std.mem.eql(u8, r.origin, "pk"),
             .method = "btree",
-            .predicate = if (sql != null and std.mem.eql(u8, row[3].?, "1")) parse.indexPredicate(sql.?) else null,
-            .definition = sql,
+            .predicate = if (r.sql != null and r.partial) parse.indexPredicate(r.sql.?) else null,
+            .definition = r.sql,
             .size_bytes = null,
             .scans = null,
         };
@@ -366,85 +382,88 @@ fn readIndexes(conn: *Conn, arena: Allocator, table: []const u8, schema: []const
     return out;
 }
 
-/// Rows `[i..end)` of `rows` that share the values in columns `keys`.
-fn groupEnd(rows: []const types.Row, i: usize, keys: []const usize) usize {
-    var end = i + 1;
-    outer: while (end < rows.len) : (end += 1) {
-        for (keys) |k| {
-            if (!std.mem.eql(u8, rows[end][k] orelse "", rows[i][k] orelse "")) break :outer;
+/// One column pair of a foreign key. Keys of several columns take that many rows, side by side.
+const ReferenceRow = struct {
+    id: u64,
+    /// The table at the other end.
+    table_name: []const u8,
+    column_name: []const u8,
+    /// Null when the reference names no columns, which means the primary key.
+    ref_column: ?[]const u8,
+    on_update: []const u8,
+    on_delete: []const u8,
+
+    /// How many rows at the start of `rows` belong to its first key.
+    fn keyLen(rows: []const ReferenceRow) usize {
+        for (rows, 0..) |r, k| {
+            if (r.id != rows[0].id or !std.mem.eql(u8, r.table_name, rows[0].table_name)) return k;
         }
+        return rows.len;
     }
-    return end;
-}
 
-fn column(arena: Allocator, rows: []const types.Row, k: usize) Allocator.Error![]const []const u8 {
-    const out = try arena.alloc([]const u8, rows.len);
-    for (out, rows) |*o, row| o.* = row[k] orelse "";
-    return out;
-}
+    fn columnNames(arena: Allocator, rows: []const ReferenceRow) Allocator.Error![]const []const u8 {
+        const out = try arena.alloc([]const u8, rows.len);
+        for (out, rows) |*name, r| name.* = r.column_name;
+        return out;
+    }
 
-/// A reference without a column list means the referenced table's primary key.
-fn targetColumns(conn: *Conn, arena: Allocator, rows: []const types.Row, k: usize, ref_table: []const u8, schema: []const u8, diag: *Diagnostic) types.Error![]const []const u8 {
-    if (rows[0][k] != null) return column(arena, rows, k);
-    const res = try conn.runBound(arena, "select name from pragma_table_info(?1, ?2) where pk > 0 order by pk", &.{ ref_table, schema }, diag);
-    return column(arena, res.rows, 0);
-}
+    fn refColumns(arena: Allocator, rows: []const ReferenceRow) Allocator.Error!?[]const []const u8 {
+        const out = try arena.alloc([]const u8, rows.len);
+        for (out, rows) |*name, r| name.* = r.ref_column orelse return null;
+        return out;
+    }
+};
 
-fn action(text: ?[]const u8) types.FkAction {
+fn action(text: []const u8) types.FkAction {
     // SQLite spells these exactly as the API does; anything else is its default.
-    return types.FkAction.parse(text orelse "") orelse .no_action;
+    return types.FkAction.parse(text) orelse .no_action;
 }
 
 fn readForeignKeys(conn: *Conn, arena: Allocator, table: []const u8, schema: []const u8, diag: *Diagnostic) types.Error![]types.ForeignKey {
-    const res = try conn.runBound(arena,
-        \\select id, seq, "table", "from", "to", on_update, on_delete
+    var rest: []const ReferenceRow = try read(conn, ReferenceRow, arena,
+        \\select id, "table" as table_name, "from" as column_name, "to" as ref_column, on_update, on_delete
         \\from pragma_foreign_key_list(?1, ?2) order by id desc, seq
     , &.{ table, schema }, diag);
     var out: std.ArrayList(types.ForeignKey) = .empty;
-    var i: usize = 0;
-    while (i < res.rows.len) {
-        const end = groupEnd(res.rows, i, &.{0});
-        const rows = res.rows[i..end];
-        const ref_table = rows[0][2].?;
-        const cols = try column(arena, rows, 3);
+    while (rest.len > 0) {
+        const rows = rest[0..ReferenceRow.keyLen(rest)];
+        rest = rest[rows.len..];
+        const cols = try ReferenceRow.columnNames(arena, rows);
         try out.append(arena, .{
             .name = try constraintName(arena, table, cols, "fkey"),
             .columns = cols,
             .ref_schema = schema,
-            .ref_table = ref_table,
-            .ref_columns = try targetColumns(conn, arena, rows, 4, ref_table, schema, diag),
-            .on_update = action(rows[0][5]),
-            .on_delete = action(rows[0][6]),
+            .ref_table = rows[0].table_name,
+            .ref_columns = try ReferenceRow.refColumns(arena, rows) orelse
+                try primaryKey(arena, try read(conn, ColumnRow, arena, columns_sql, &.{ rows[0].table_name, schema }, diag)),
+            .on_update = action(rows[0].on_update),
+            .on_delete = action(rows[0].on_delete),
         });
-        i = end;
     }
     return out.items;
 }
 
 fn readReferences(conn: *Conn, arena: Allocator, table: []const u8, schema: []const u8, q: []const u8, pk: []const []const u8, diag: *Diagnostic) types.Error![]types.Reference {
-    const res = try conn.runBound(arena, try withSchema(arena,
-        \\select m.name, f.id, f."from", f."to", f.on_update, f.on_delete
+    var rest: []const ReferenceRow = try read(conn, ReferenceRow, arena, try withSchema(arena,
+        \\select f.id, m.name as table_name, f."from" as column_name, f."to" as ref_column, f.on_update, f.on_delete
         \\from {s}.sqlite_schema m join pragma_foreign_key_list(m.name, ?2) f
         \\where m.type = 'table' and f."table" = ?1 collate nocase
         \\order by m.name, f.id desc, f.seq
     , q), &.{ table, schema }, diag);
     var out: std.ArrayList(types.Reference) = .empty;
-    var i: usize = 0;
-    while (i < res.rows.len) {
-        const end = groupEnd(res.rows, i, &.{ 0, 1 });
-        const rows = res.rows[i..end];
-        const from_table = rows[0][0].?;
-        const cols = try column(arena, rows, 2);
+    while (rest.len > 0) {
+        const rows = rest[0..ReferenceRow.keyLen(rest)];
+        rest = rest[rows.len..];
+        const cols = try ReferenceRow.columnNames(arena, rows);
         try out.append(arena, .{
-            .name = try constraintName(arena, from_table, cols, "fkey"),
+            .name = try constraintName(arena, rows[0].table_name, cols, "fkey"),
             .schema = schema,
-            .table = from_table,
+            .table = rows[0].table_name,
             .columns = cols,
-            .ref_columns = if (rows[0][3] != null) try column(arena, rows, 3) else pk,
-            .on_update = action(rows[0][4]),
-            .on_delete = action(rows[0][5]),
+            .ref_columns = try ReferenceRow.refColumns(arena, rows) orelse pk,
+            .on_update = action(rows[0].on_update),
+            .on_delete = action(rows[0].on_delete),
         });
-        i = end;
     }
     return out.items;
 }
@@ -546,11 +565,6 @@ fn budgetError(err: types.Error, budget_ms: ?u32, diag: *Diagnostic) types.Error
     return err;
 }
 
-test "display name drops the directory and URI parameters" {
-    try std.testing.expectEqualStrings("app.db", displayName("/srv/data/app.db", false));
-    try std.testing.expectEqualStrings("conf", displayName("file:conf?mode=memory&cache=shared", true));
-}
-
 test "every spelling of an in-memory database keeps to one connection" {
     for ([_]Target{
         .{ .path = ":memory:", .uri = false },
@@ -563,4 +577,9 @@ test "every spelling of an in-memory database keeps to one connection" {
         defer self.adapter().deinit();
         try std.testing.expectEqual(1, self.pool.conns.len);
     }
+}
+
+test "display name drops the directory and URI parameters" {
+    try std.testing.expectEqualStrings("app.db", displayName("/srv/data/app.db", false));
+    try std.testing.expectEqualStrings("conf", displayName("file:conf?mode=memory&cache=shared", true));
 }

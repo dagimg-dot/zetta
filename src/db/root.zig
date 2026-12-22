@@ -47,6 +47,7 @@ test {
     _ = @import("dsn.zig");
     _ = @import("builder.zig");
     _ = @import("pool.zig");
+    _ = @import("row.zig");
     _ = @import("statement.zig");
     _ = @import("sqlite/Conn.zig");
     _ = @import("sqlite/Sqlite.zig");
