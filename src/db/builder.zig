@@ -7,6 +7,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Diagnostic = @import("Diagnostic.zig");
+const types = @import("types.zig");
 
 pub const Match = enum { all, any };
 
@@ -204,9 +206,60 @@ fn likePattern(arena: Allocator, op: Op, v: []const u8) Allocator.Error![]const 
     return out.items;
 }
 
+/// A statement with its bound values.
+pub const Statement = struct {
+    text: [:0]const u8,
+    params: []const []const u8,
+};
+
+/// One page of a table, filtered and sorted by raw SQL, a builder, or both.
+pub fn browseStatement(arena: Allocator, req: types.BrowseRequest, d: *const Dialect) Allocator.Error!Statement {
+    const compiled = if (req.builder) |b| try compile(arena, b, d, .bind) else Compiled.empty;
+    var out: Writer.Allocating = .init(arena);
+    writeBrowse(&out.writer, req, compiled, d) catch return error.OutOfMemory;
+    return .{ .text = try out.toOwnedSliceSentinel(0), .params = compiled.params };
+}
+
+/// How many rows of a table match.
+pub fn countStatement(arena: Allocator, req: types.CountRequest, d: *const Dialect) Allocator.Error!Statement {
+    const compiled = if (req.builder) |b| try compile(arena, b, d, .bind) else Compiled.empty;
+    var out: Writer.Allocating = .init(arena);
+    writeCount(&out.writer, req, compiled, d) catch return error.OutOfMemory;
+    return .{ .text = try out.toOwnedSliceSentinel(0), .params = compiled.params };
+}
+
+fn writeBrowse(w: *Writer, req: types.BrowseRequest, compiled: Compiled, d: *const Dialect) Writer.Error!void {
+    try w.writeAll("select * from ");
+    try writeTable(w, req.table, d);
+    try writeWhere(w, req.filter, compiled.where);
+    try writeOrder(w, req.order, compiled.order);
+    try w.print(" limit {d} offset {d}", .{ req.limit, req.offset });
+}
+
+fn writeCount(w: *Writer, req: types.CountRequest, compiled: Compiled, d: *const Dialect) Writer.Error!void {
+    try w.writeAll("select count(*) from ");
+    try writeTable(w, req.table, d);
+    try writeWhere(w, req.filter, compiled.where);
+}
+
+fn writeTable(w: *Writer, table: types.TableRef, d: *const Dialect) Writer.Error!void {
+    try d.quoteIdent(w, table.schema);
+    try w.writeByte('.');
+    try d.quoteIdent(w, table.table);
+}
+
+/// Reads the one cell of a `countStatement` result.
+pub fn countFrom(res: types.ResultSet, diag: *Diagnostic) types.Error!u64 {
+    const cell = if (res.rows.len == 1) res.rows[0][0] else null;
+    return std.fmt.parseInt(u64, cell orelse "", 10) catch {
+        diag.print("count(*) returned {s}", .{cell orelse "nothing"});
+        return error.QueryFailed;
+    };
+}
+
 /// ` where ...` from a raw filter, a compiled condition, or both joined with AND.
 /// The raw filter sits on its own lines so a trailing `--` comment cannot swallow the rest.
-pub fn writeWhere(w: *Writer, raw: ?[]const u8, compiled: []const u8) Writer.Error!void {
+fn writeWhere(w: *Writer, raw: ?[]const u8, compiled: []const u8) Writer.Error!void {
     const r = raw orelse "";
     if (r.len > 0 and compiled.len > 0) return w.print(" where (\n{s}\n) and ({s})", .{ r, compiled });
     if (r.len > 0) return w.print(" where (\n{s}\n)", .{r});
@@ -214,7 +267,7 @@ pub fn writeWhere(w: *Writer, raw: ?[]const u8, compiled: []const u8) Writer.Err
 }
 
 /// ` order by ...` from a raw list, a compiled list, or the raw one first and then the compiled one.
-pub fn writeOrder(w: *Writer, raw: ?[]const u8, compiled: []const u8) Writer.Error!void {
+fn writeOrder(w: *Writer, raw: ?[]const u8, compiled: []const u8) Writer.Error!void {
     const r = raw orelse "";
     if (r.len > 0 and compiled.len > 0) return w.print(" order by {s}, {s}", .{ r, compiled });
     if (r.len > 0) return w.print(" order by {s}", .{r});
@@ -229,6 +282,13 @@ pub fn writeDoubleQuoted(w: *Writer, name: []const u8) Writer.Error!void {
         try w.writeByte(ch);
     }
     try w.writeByte('"');
+}
+
+/// `writeDoubleQuoted` as a string.
+pub fn doubleQuoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    writeDoubleQuoted(&out.writer, name) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// `'text'` with embedded single quotes doubled, the standard SQL form.
@@ -260,6 +320,31 @@ test "values are literals and names are identifiers, whatever is typed" {
     const b: Builder = .{ .filters = &.{.{ .column = "we\"ird", .op = .eq, .value = "x' or 1=1 --" }} };
     try testing.expectEqualStrings("\"we\"\"ird\" = 'x'' or 1=1 --'", try displayWhere(arena, b, &test_dialects.postgres));
     try testing.expectEqualStrings("\"we\"\"ird\" = 'x'' or 1=1 --'", try displayWhere(arena, b, &test_dialects.sqlite));
+}
+
+test "quotes double the quote they use, and nothing else" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("\"we\"\"i'rd\"", try doubleQuoted(arena_state.allocator(), "we\"i'rd"));
+    var buf: [32]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try writeSingleQuoted(&w, "it's \\ \"so\"");
+    try testing.expectEqualStrings("'it''s \\ \"so\"'", w.buffered());
+}
+
+test "browse and count quote the table and put raw SQL before the builder's" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const table: types.TableRef = .{ .schema = "main", .table = "we\"ird" };
+    const b: Builder = .{ .filters = &.{.{ .column = "a", .op = .eq, .value = "1" }}, .sorts = &.{.{ .column = "a" }} };
+
+    const page = try browseStatement(arena, .{ .table = table, .filter = "b > 2 -- note", .order = "b", .builder = b, .limit = 10, .offset = 20 }, &test_dialects.sqlite);
+    try testing.expectEqualStrings("select * from \"main\".\"we\"\"ird\" where (\nb > 2 -- note\n) and (\"a\" = ?1) order by b, \"a\" asc limit 10 offset 20", page.text);
+    try testing.expectEqual(1, page.params.len);
+    try testing.expectEqualStrings("select * from \"main\".\"we\"\"ird\" limit 100 offset 0", (try browseStatement(arena, .{ .table = table }, &test_dialects.postgres)).text);
+    try testing.expectEqualStrings("select count(*) from \"main\".\"we\"\"ird\" where \"a\" = $1", (try countStatement(arena, .{ .table = table, .builder = b }, &test_dialects.postgres)).text);
+    try testing.expectEqualStrings("select count(*) from \"main\".\"we\"\"ird\" where (\nb > 2\n)", (try countStatement(arena, .{ .table = table, .filter = "b > 2" }, &test_dialects.sqlite)).text);
 }
 
 test "several filters join with AND or OR and are parenthesised" {

@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const c = @import("c.zig").c;
 const Diagnostic = @import("../Diagnostic.zig");
 const types = @import("../types.zig");
+const builder = @import("../builder.zig");
 const statement = @import("../statement.zig");
 const Error = types.Error;
 
@@ -81,27 +82,14 @@ pub fn alive(_: *Conn) bool {
     return true;
 }
 
-/// `main` becomes `"main"`, with embedded quotes doubled.
-pub fn quoteIdent(arena: Allocator, ident: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, ident.len + 2);
-    out.appendAssumeCapacity('"');
-    for (ident) |ch| {
-        if (ch == '"') try out.append(arena, '"');
-        try out.append(arena, ch);
-    }
-    try out.append(arena, '"');
-    return out.items;
-}
-
-/// `name` as is when it needs no quotes, otherwise quoted like `quoteIdent`.
+/// `name` as is when it needs no quotes, otherwise quoted.
 pub fn quoteIfNeeded(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     const plain = name.len > 0 and !std.ascii.isDigit(name[0]) and
         for (name) |ch| {
             if (!std.ascii.isAlphanumeric(ch) and ch != '_') break false;
         } else true;
     if (plain and c.sqlite3_keyword_check(name.ptr, @intCast(name.len)) == 0) return name;
-    return quoteIdent(arena, name);
+    return builder.doubleQuoted(arena, name);
 }
 
 /// Runs every statement in `text` and returns the result of the last one.
@@ -393,12 +381,6 @@ test "a syntax error points at its statement's line, not the first match" {
         \\LINE 2: select 1 where 1 = = 2
         \\                           ^
     , diag.message());
-}
-
-test "identifiers are quoted with embedded quotes doubled" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    try std.testing.expectEqualStrings("\"we\"\"ird\"", try quoteIdent(arena_state.allocator(), "we\"ird"));
 }
 
 test "identifiers are quoted only when they need it" {

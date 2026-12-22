@@ -118,7 +118,7 @@ fn catalog(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Error!typ
             \\select name, type from {s}.sqlite_schema
             \\where type in ('table', 'view') and name not like 'sqlite\_%' escape '\'
             \\order by name
-        , .{try Conn.quoteIdent(arena, name)});
+        , .{try builder.doubleQuoted(arena, name)});
         const res = try lease.conn.runAll(arena, text, .{}, diag);
         const tables = try arena.alloc(types.Table, res.rows.len);
         for (tables, res.rows) |*table, t| {
@@ -219,7 +219,7 @@ fn lookup(conn: *Conn, arena: Allocator, table: types.TableRef, diag: *Diagnosti
     const known = try conn.runBound(arena, "select name from pragma_database_list where name = ?1 collate nocase", &.{table.schema}, diag);
     if (known.rows.len == 0) return notFound(table, diag);
     const schema = known.rows[0][0].?;
-    const q = try Conn.quoteIdent(arena, schema);
+    const q = try builder.doubleQuoted(arena, schema);
 
     const head = try conn.runBound(arena, try withSchema(arena,
         \\select name, type, sql from {s}.sqlite_schema
@@ -242,25 +242,17 @@ fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diag
     const conn = lease.conn;
     const found = try lookup(conn, arena, req.table, diag);
 
-    const compiled = if (req.builder) |b| try builder.compile(arena, b, &dialect, .bind) else builder.Compiled.empty;
-    var text: std.Io.Writer.Allocating = .init(arena);
-    const w = &text.writer;
-    w.print("select count(*) from {s}.{s}", .{ found.q, try Conn.quoteIdent(arena, found.name) }) catch return error.OutOfMemory;
-    builder.writeWhere(w, req.filter, compiled.where) catch return error.OutOfMemory;
-    w.writeByte(0) catch return error.OutOfMemory;
-    const z = text.written();
+    var stored = req;
+    stored.table = .{ .schema = found.schema, .table = found.name };
+    const stmt = try builder.countStatement(arena, stored, &dialect);
     const dqs = if (req.builder != null) conn.strictIdentifiers() else null;
     defer if (dqs) |was| conn.restoreDoubleQuotedStrings(was);
     const deadline: Conn.Deadline = .after(self.io, req.budget_ms);
-    const res = conn.runBoundUntil(arena, z[0 .. z.len - 1 :0], compiled.params, &deadline, diag) catch |err| {
+    const res = conn.runBoundUntil(arena, stmt.text, stmt.params, &deadline, diag) catch |err| {
         if (err == error.Timeout) diag.print("counting took longer than the {d} ms budget", .{req.budget_ms});
         return err;
     };
-    const cell = if (res.rows.len == 1) res.rows[0][0] else null;
-    return std.fmt.parseInt(u64, cell orelse "", 10) catch {
-        diag.print("count(*) returned {s}", .{cell orelse "nothing"});
-        return error.QueryFailed;
-    };
+    return builder.countFrom(res, diag);
 }
 
 fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagnostic) types.Error!types.TableDetail {
@@ -524,25 +516,14 @@ fn browse(ptr: *anyopaque, arena: Allocator, req: types.BrowseRequest, diag: *Di
 }
 
 fn browseRows(conn: *Conn, arena: Allocator, req: types.BrowseRequest, diag: *Diagnostic) types.Error!types.ResultSet {
-    var text: std.Io.Writer.Allocating = .init(arena);
-    const w = &text.writer;
-    w.print("select * from {s}.{s}", .{
-        try Conn.quoteIdent(arena, req.table.schema),
-        try Conn.quoteIdent(arena, req.table.table),
-    }) catch return error.OutOfMemory;
-    const compiled = if (req.builder) |b| try builder.compile(arena, b, &dialect, .bind) else builder.Compiled.empty;
-    builder.writeWhere(w, req.filter, compiled.where) catch return error.OutOfMemory;
-    builder.writeOrder(w, req.order, compiled.order) catch return error.OutOfMemory;
-    w.print(" limit {d} offset {d}", .{ req.limit, req.offset }) catch return error.OutOfMemory;
-    // Bound values need one prepared statement; a raw filter keeps running every statement as before.
+    const stmt = try builder.browseStatement(arena, req, &dialect);
     const limits: types.Limits = .{ .max_rows = req.limit, .max_bytes = req.max_bytes };
-    if (req.builder == null) return conn.runAll(arena, text.written(), limits, diag);
+    // Bound values need one prepared statement; a raw filter keeps running every statement as before.
+    if (req.builder == null) return conn.runAll(arena, stmt.text, limits, diag);
     // The builder quotes every column, and a misspelt one must fail rather than compare as a string.
     const dqs = conn.strictIdentifiers();
     defer conn.restoreDoubleQuotedStrings(dqs);
-    w.writeByte(0) catch return error.OutOfMemory;
-    const z = text.written();
-    return conn.runBoundLimited(arena, z[0 .. z.len - 1 :0], compiled.params, limits, diag);
+    return conn.runBoundLimited(arena, stmt.text, stmt.params, limits, diag);
 }
 
 fn query(ptr: *anyopaque, arena: Allocator, text: []const u8, options: types.QueryOptions, diag: *Diagnostic) types.Error!types.ResultSet {

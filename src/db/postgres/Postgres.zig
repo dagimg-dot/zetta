@@ -170,21 +170,11 @@ fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diag
         return error.NotFound;
     }
 
-    var text: std.Io.Writer.Allocating = .init(arena);
-    const w = &text.writer;
-    const compiled = if (req.builder) |b| try builder.compile(arena, b, &dialect, .bind) else builder.Compiled.empty;
-    w.print("select count(*) from {s}.{s}", .{ try quoteIdent(arena, req.table.schema), try quoteIdent(arena, req.table.table) }) catch return error.OutOfMemory;
-    builder.writeWhere(w, req.filter, compiled.where) catch return error.OutOfMemory;
+    const stmt = try builder.countStatement(arena, req, &dialect);
     // The extended protocol takes exactly one statement, so the filter cannot smuggle in another.
-    const how: How = .{ .params = try bindParams(arena, compiled.params) };
+    const how: How = .{ .params = try bindParams(arena, stmt.params) };
     // statement_timeout = 0 would mean no limit at all.
-    const res = try self.runBudgeted(arena, text.written(), how, .{ .max_rows = 1 }, @max(req.budget_ms, 1), nonEmpty(req.filter), diag);
-
-    const cell = if (res.rows.len == 1) res.rows[0][0] else null;
-    return std.fmt.parseInt(u64, cell orelse "", 10) catch {
-        diag.print("count(*) returned {s}", .{cell orelse "nothing"});
-        return error.QueryFailed;
-    };
+    return builder.countFrom(try self.runBudgeted(arena, stmt.text, how, .{ .max_rows = 1 }, @max(req.budget_ms, 1), nonEmpty(req.filter), diag), diag);
 }
 
 fn catalog(ptr: *anyopaque, arena: Allocator, diag: *Diagnostic) types.Error!types.Catalog {
@@ -575,7 +565,7 @@ fn writeDdl(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
     };
     if (in.comment) |text| {
         try w.print("\n\nCOMMENT ON {s} {s} IS ", .{ object, in.qualified });
-        try writeLiteral(w, text);
+        try builder.writeSingleQuoted(w, text);
         try w.writeAll(";");
         gap = false;
     }
@@ -584,51 +574,21 @@ fn writeDdl(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
         try w.writeAll(if (gap) "\n\n" else "\n");
         gap = false;
         try w.print("COMMENT ON COLUMN {s}.{s} IS ", .{ in.qualified, row[6].? });
-        try writeLiteral(w, text);
+        try builder.writeSingleQuoted(w, text);
         try w.writeAll(";");
     }
 }
 
-/// A standard-conforming string literal: quotes doubled, backslashes left alone.
-fn writeLiteral(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte('\'');
-    for (text) |ch| {
-        if (ch == '\'') try w.writeByte('\'');
-        try w.writeByte(ch);
-    }
-    try w.writeByte('\'');
-}
-
-/// `name` becomes `"name"`, with embedded quotes doubled, as PQescapeIdentifier does.
-pub fn quoteIdent(arena: Allocator, ident: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, ident.len + 2);
-    out.appendAssumeCapacity('"');
-    for (ident) |ch| {
-        if (ch == '"') try out.append(arena, '"');
-        try out.append(arena, ch);
-    }
-    try out.append(arena, '"');
-    return out.items;
-}
-
 fn browse(ptr: *anyopaque, arena: Allocator, req: types.BrowseRequest, diag: *Diagnostic) types.Error!types.ResultSet {
     const self = from(ptr);
-    var text: std.Io.Writer.Allocating = .init(arena);
-    const w = &text.writer;
-    const compiled = if (req.builder) |b| try builder.compile(arena, b, &dialect, .bind) else builder.Compiled.empty;
-    w.print("select * from {s}.{s}", .{ try quoteIdent(arena, req.table.schema), try quoteIdent(arena, req.table.table) }) catch return error.OutOfMemory;
-    builder.writeWhere(w, req.filter, compiled.where) catch return error.OutOfMemory;
-    builder.writeOrder(w, req.order, compiled.order) catch return error.OutOfMemory;
-    w.print(" limit {d} offset {d}", .{ req.limit, req.offset }) catch return error.OutOfMemory;
+    const stmt = try builder.browseStatement(arena, req, &dialect);
     const caller_sql = nonEmpty(req.filter) or nonEmpty(req.order);
     // With a builder the statement goes through the extended protocol, which binds the values.
     // In read-only mode a raw filter goes that way too, so it cannot hold a second statement.
-    const params: ?[]const Conn.Param = if (req.builder != null)
-        try bindParams(arena, compiled.params)
-    else if (self.read_only and caller_sql) &.{} else null;
+    const extended = req.builder != null or (self.read_only and caller_sql);
+    const how: How = .{ .params = if (extended) try bindParams(arena, stmt.params) else null };
     const limits: types.Limits = .{ .max_rows = req.limit, .max_bytes = req.max_bytes };
-    return self.runBudgeted(arena, text.written(), .{ .params = params }, limits, req.budget_ms, caller_sql, diag);
+    return self.runBudgeted(arena, stmt.text, how, limits, req.budget_ms, caller_sql, diag);
 }
 
 fn nonEmpty(s: ?[]const u8) bool {
@@ -678,19 +638,6 @@ test "trigger type bits decode into events in a fixed order" {
     // ROW | BEFORE | INSERT | UPDATE
     const events = try triggerEvents(arena_state.allocator(), 1 | 2 | 4 | 16);
     try std.testing.expectEqualSlices(types.TriggerEvent, &.{ .insert, .update }, events);
-}
-
-test "comment literals double their quotes" {
-    var buf: [32]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeLiteral(&w, "it's");
-    try std.testing.expectEqualStrings("'it''s'", w.buffered());
-}
-
-test "identifiers are quoted with embedded quotes doubled" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    try std.testing.expectEqualStrings("\"we\"\"ird\"", try quoteIdent(arena_state.allocator(), "we\"ird"));
 }
 
 test "DO and CALL are found past comments and empty statements" {
