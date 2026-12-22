@@ -8,7 +8,7 @@ export const GET: APIRoute = ({ site }) => {
 
 > A database explorer for Postgres and SQLite in one binary under 3 MB. Browse and query in your browser, or run SQL from the shell.
 
-zetta is free and open source under the MIT license.${release ? ` The latest release is ${release}.` : ""} It serves its web UI from the binary to the browser you already have, on 127.0.0.1 with a one-time token. It speaks the Postgres wire protocol itself, with TLS, and compiles SQLite in, so it needs no libpq, OpenSSL or other client. Prebuilt binaries exist for macOS (Apple Silicon), Linux (x86_64, arm64) and Windows (x64, arm64), and the Docker image is workflowjd/zetta (also ghcr.io/dagimg-dot/zetta).
+zetta is free and open source under the MIT license.${release ? ` The latest release is ${release}.` : ""} It serves its web UI from the binary to the browser you already have, on 127.0.0.1 with a random token. It speaks the Postgres wire protocol itself, with TLS, and compiles SQLite in, so it needs no libpq, OpenSSL or other client. Prebuilt binaries exist for macOS (Apple Silicon), Linux (x86_64, arm64) and Windows (x64, arm64), and the Docker image is workflowjd/zetta (also ghcr.io/dagimg-dot/zetta).
 
 Quick start:
 

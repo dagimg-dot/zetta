@@ -54,7 +54,7 @@ export const faq = [
 	},
 	{
 		q: "Is it safe to point zetta at a real database?",
-		a: "zetta listens on 127.0.0.1 with a new one-time token each run, and refuses other hosts and origins. With --read-only it refuses writes inside the database adapter, not just in the UI, and passwords never reach a log. For a hard guarantee on Postgres, connect as a read-only role.",
+		a: "zetta listens on 127.0.0.1 with a new random token each run, and refuses other hosts and origins. With --read-only it refuses writes inside the database adapter, not just in the UI, and passwords never reach a log. For a hard guarantee on Postgres, connect as a read-only role.",
 	},
 	{
 		q: "How is zetta different from a desktop database client?",

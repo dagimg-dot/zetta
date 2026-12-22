@@ -93,7 +93,7 @@ zetta query postgres://me@localhost/app -f csv < report.sql > report.csv
 zetta tables app.db                               # list schemas and tables
 ```
 
-`zetta` prints a URL with a one-time token and opens it in your browser, on port 1993 or the next free one. A database is a `postgres://` URL, a Postgres keyword string (`host=... dbname=...`) or a SQLite file. Set `DATABASE_URL` instead of passing it to keep a password out of the process list. `zetta <command> --help` lists every option, and every flag also has an environment variable.
+`zetta` prints a URL with a random token, new each run, and opens it in your browser, on port 1993 or the next free one. A database is a `postgres://` URL, a Postgres keyword string (`host=... dbname=...`) or a SQLite file. Set `DATABASE_URL` instead of passing it to keep a password out of the process list. `zetta <command> --help` lists every option, and every flag also has an environment variable.
 
 ## Docker
 
