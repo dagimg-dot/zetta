@@ -12,6 +12,7 @@ const conninfo = @import("conninfo.zig");
 const settings_mod = @import("settings.zig");
 const sql = @import("sql.zig");
 const check = @import("check.zig");
+const ddl = @import("ddl.zig");
 const row = @import("../row.zig");
 const builder = @import("../builder.zig");
 const statement = @import("../statement.zig");
@@ -337,7 +338,7 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
         .foreign_keys = try foreignKeysFrom(arena, foreign_keys),
         .referenced_by = try referencesFrom(arena, referenced_by),
         .triggers = triggers,
-        .ddl = try ddl(arena, .{
+        .ddl = try ddl.text(arena, .{
             .head = head,
             .columns = column_rows,
             .constraints = constraint_rows,
@@ -460,99 +461,6 @@ fn triggerEvents(arena: Allocator, tgtype: u16) Allocator.Error![]const types.Tr
     var out: std.ArrayList(types.TriggerEvent) = .empty;
     for (bits) |b| if (tgtype & b[0] != 0) try out.append(arena, b[1]);
     return out.items;
-}
-
-const DdlInput = struct {
-    head: sql.DetailTable,
-    columns: []const sql.Column,
-    constraints: []const sql.Constraint,
-    indexes: []const sql.Index,
-    triggers: []const types.Trigger,
-};
-
-fn ddl(arena: Allocator, in: DdlInput) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    writeDdl(&out.writer, in) catch return error.OutOfMemory;
-    return out.written();
-}
-
-fn writeDdl(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
-    switch (in.head.kind) {
-        'v', 'm' => try writeView(w, in.head),
-        else => try writeTable(w, in),
-    }
-
-    var gap = true;
-    for (in.indexes) |idx| {
-        // Its constraint, already in the table, creates it.
-        if (idx.owned_by_constraint) continue;
-        try startStatement(w, &gap);
-        try w.print("{s};", .{idx.definition});
-    }
-    gap = true;
-    for (in.triggers) |t| {
-        try startStatement(w, &gap);
-        try w.print("{s};", .{t.definition});
-    }
-    try writeComments(w, in);
-}
-
-/// A blank line before the first statement of a group, a line break before the others.
-fn startStatement(w: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
-    try w.writeAll(if (first.*) "\n\n" else "\n");
-    first.* = false;
-}
-
-fn writeView(w: *std.Io.Writer, head: sql.DetailTable) std.Io.Writer.Error!void {
-    const definition = std.mem.trim(u8, head.view_definition orelse "", " \t\r\n;");
-    try w.print("CREATE {s}VIEW {s} AS\n{s};", .{ if (head.kind == 'm') "MATERIALIZED " else "", head.qualified_name, definition });
-}
-
-fn writeTable(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
-    try w.print("CREATE {s}TABLE {s} (", .{ if (in.head.kind == 'f') "FOREIGN " else "", in.head.qualified_name });
-    var separator: []const u8 = "\n  ";
-    for (in.columns) |col| {
-        try w.print("{s}{s} {s}", .{ separator, col.quoted_name, col.type_name });
-        separator = ",\n  ";
-        if (col.generated != null and col.default_value != null) {
-            try w.print(" GENERATED ALWAYS AS ({s}) {s}", .{ col.default_value.?, if (col.generated == 'v') "VIRTUAL" else "STORED" });
-        } else if (col.identity) |identity| {
-            try w.print(" GENERATED {s} AS IDENTITY", .{if (identity == 'a') "ALWAYS" else "BY DEFAULT"});
-        } else if (col.default_value) |default| {
-            try w.print(" DEFAULT {s}", .{default});
-        }
-        if (!col.nullable) try w.writeAll(" NOT NULL");
-    }
-    for (in.constraints) |con| {
-        try w.print("{s}CONSTRAINT {s} {s}", .{ separator, con.quoted_name, con.definition });
-        separator = ",\n  ";
-    }
-    try w.writeAll("\n)");
-    if (in.head.partition_key) |key| try w.print(" PARTITION BY {s}", .{key});
-    try w.writeByte(';');
-}
-
-fn writeComments(w: *std.Io.Writer, in: DdlInput) std.Io.Writer.Error!void {
-    var gap = true;
-    if (in.head.comment) |comment| {
-        try startStatement(w, &gap);
-        const object = switch (in.head.kind) {
-            'v' => "VIEW",
-            'm' => "MATERIALIZED VIEW",
-            'f' => "FOREIGN TABLE",
-            else => "TABLE",
-        };
-        try w.print("COMMENT ON {s} {s} IS ", .{ object, in.head.qualified_name });
-        try builder.writeSingleQuoted(w, comment);
-        try w.writeByte(';');
-    }
-    for (in.columns) |col| {
-        const comment = col.comment orelse continue;
-        try startStatement(w, &gap);
-        try w.print("COMMENT ON COLUMN {s}.{s} IS ", .{ in.head.qualified_name, col.quoted_name });
-        try builder.writeSingleQuoted(w, comment);
-        try w.writeByte(';');
-    }
 }
 
 fn browse(ptr: *anyopaque, arena: Allocator, req: types.BrowseRequest, diag: *Diagnostic) types.Error!types.ResultSet {
