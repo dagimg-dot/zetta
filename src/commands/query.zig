@@ -26,7 +26,7 @@ pub const Args = struct {
         .{ .field = "sql", .positional = true, .help = "SQL to run (default: read stdin)" },
         .{ .field = "format", .short = 'f', .env = &.{"ZETTA_FORMAT"}, .help = "Output format" },
         common.read_only,
-        .{ .field = "max_rows", .short = 'n', .value_name = "N", .help = "Print at most N rows" },
+        .{ .field = "max_rows", .short = 'n', .value_name = "N", .env = &.{"ZETTA_MAX_ROWS"}, .help = "Print at most N rows" },
     };
     pub const examples = [_]cli.Example{
         .{ .command = "zetta query app.db 'select * from users limit 5'" },

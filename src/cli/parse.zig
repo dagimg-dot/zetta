@@ -465,11 +465,24 @@ fn assignPositional(comptime T: type, target: *T, seen: anytype, next: *usize, t
     return .failed;
 }
 
-/// Fills unset options from the environment, then checks required ones.
+/// Whether an option that rules `o` out is already set.
+fn ruledOut(comptime T: type, comptime o: Option, seen: anytype) bool {
+    return inline for (comptime spec.options(T), 0..) |other, k| {
+        const clash = comptime for (o.conflicts) |c| {
+            if (mem.eql(u8, c, other.field)) break true;
+        } else for (other.conflicts) |c| {
+            if (mem.eql(u8, c, o.field)) break true;
+        } else false;
+        if (clash and seen[k]) break true;
+    } else false;
+}
+
+/// Fills unset options from the environment, then checks required ones. A variable gives way to a
+/// conflicting flag, since the command line wins.
 fn finish(comptime T: type, target: *T, comptime opts: []const Option, seen: anytype, env: anytype) ?Failure {
     inline for (opts) |o| {
         const k = comptime optionIndex(T, o);
-        if (!seen[k]) {
+        if (!seen[k] and !ruledOut(T, o, seen)) {
             inline for (o.env) |name| {
                 if (!seen[k]) {
                     if (env.get(name)) |text| {
@@ -638,8 +651,8 @@ const TestCli = struct {
     pub const default_command = "serve";
     pub const Command = union(enum) { serve: Serve, query: Query };
     pub const options = [_]Option{
-        .{ .field = "verbose", .short = 'v', .count = true, .global = true, .help = "More logging" },
-        .{ .field = "quiet", .short = 'q', .global = true, .conflicts = &.{"verbose"}, .help = "Less logging" },
+        .{ .field = "verbose", .short = 'v', .count = true, .global = true, .env = &.{"ZETTA_VERBOSE"}, .help = "More logging" },
+        .{ .field = "quiet", .short = 'q', .global = true, .conflicts = &.{"verbose"}, .env = &.{"ZETTA_QUIET"}, .help = "Less logging" },
         .{ .field = "color", .global = true, .value_name = "WHEN", .help = "Color" },
     };
 };
@@ -708,6 +721,17 @@ test "a flag no command would take is still refused at the root, with the closes
     }
     // Only another command has it.
     try testing.expectEqual(Failure.Kind.unknown_argument, parseTest(&.{ "-f", "csv", "app.db" }, .{}).failure.kind);
+}
+
+test "a flag beats a variable for the option it conflicts with" {
+    const env: TestEnv = .{ .pairs = &.{ .{ "ZETTA_QUIET", "1" }, .{ "ZETTA_VERBOSE", "2" } } };
+    const loud = parseTest(&.{ "-v", "serve", "a.db" }, env).run;
+    try testing.expectEqual(1, loud.verbose);
+    try testing.expect(!loud.quiet);
+    const silent = parseTest(&.{ "-q", "serve", "a.db" }, env).run;
+    try testing.expectEqual(0, silent.verbose);
+    try testing.expect(silent.quiet);
+    try testing.expectEqual(2, parseTest(&.{ "serve", "a.db" }, env).run.verbose);
 }
 
 test "negatable switches accept --no-" {

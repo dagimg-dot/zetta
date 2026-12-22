@@ -74,7 +74,7 @@ pub const Args = struct {
         \\For a database that starts alongside zetta, as in Docker Compose, and refuses
         \\connections for its first moments. 0 tries once. The Docker image sets 30.
         },
-        .{ .field = "open", .negatable = true, .help = "Open the UI in a browser (default: when stdout is a terminal)" },
+        .{ .field = "open", .negatable = true, .env = &.{"ZETTA_OPEN"}, .help = "Open the UI in a browser (default: when stdout is a terminal)" },
     };
     pub const examples = [_]cli.Example{
         .{ .command = "zetta ./app.db", .help = "Browse a SQLite file" },

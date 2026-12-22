@@ -12,7 +12,7 @@ pub const Args = struct {
     pub const aliases = [_][]const u8{"ls"};
     pub const options = [_]cli.Option{
         common.dsn,
-        .{ .field = "format", .short = 'f', .help = "Output format" },
+        .{ .field = "format", .short = 'f', .env = &.{"ZETTA_TABLES_FORMAT"}, .help = "Output format" },
     };
 };
 
