@@ -989,7 +989,7 @@ test "postgres read-only mode cannot be switched off from SQL" {
     testing.io.random(&rand);
     const t = try std.fmt.allocPrint(arena, "zetta_ro_{x}", .{std.mem.readInt(u32, &rand, .little)});
     try exec(rw, try std.fmt.allocPrint(arena, "create table {s} (x integer)", .{t}));
-    defer exec(rw, std.fmt.allocPrint(arena, "drop table {s}", .{t}) catch unreachable) catch {};
+    defer exec(rw, std.fmt.allocPrint(arena, "drop table {s}", .{t}) catch unreachable) catch {}; // Only a leftover table is at stake, under a random name.
     const insert = try std.fmt.allocPrint(arena, "insert into {s} values (1)", .{t});
 
     const attempts = [_][]const u8{

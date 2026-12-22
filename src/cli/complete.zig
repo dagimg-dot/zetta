@@ -99,8 +99,8 @@ pub fn candidates(comptime Root: type, words: []const []const u8, w: *Writer) Wr
         if (comptime spec.defaultCommandType(Root)) |Default| if (try valuesFor(Default, spec.options(Default), prev, current, w)) return;
     }
     if (current.len > 0 and current[0] == '-') {
-        try flags(Root, spec.options(Root), current, w);
-        if (comptime spec.defaultCommandType(Root)) |Default| try flags(Default, spec.options(Default), current, w);
+        try flags(spec.options(Root), current, w);
+        if (comptime spec.defaultCommandType(Root)) |Default| try flags(spec.options(Default), current, w);
         try emitIf(w, current, "--help");
         try emitIf(w, current, "--version");
         return;
@@ -117,8 +117,8 @@ fn forCommand(comptime Root: type, comptime T: type, before: []const []const u8,
         if (try valuesFor(Root, spec.globals(Root), prev, current, w)) return;
     }
     if (current.len > 0 and current[0] == '-') {
-        try flags(T, spec.options(T), current, w);
-        try flags(Root, spec.globals(Root), current, w);
+        try flags(spec.options(T), current, w);
+        try flags(spec.globals(Root), current, w);
         try emitIf(w, current, "--help");
         return;
     }
@@ -145,13 +145,12 @@ fn valuesFor(comptime T: type, comptime opts: []const Option, prev: []const u8, 
     return false;
 }
 
-fn flags(comptime T: type, comptime opts: []const Option, current: []const u8, w: *Writer) Writer.Error!void {
+fn flags(comptime opts: []const Option, current: []const u8, w: *Writer) Writer.Error!void {
     inline for (opts) |o| {
         if (o.positional or o.hide) continue;
         try emitIf(w, current, "--" ++ comptime spec.longName(o));
         if (o.negatable) try emitIf(w, current, "--no-" ++ comptime spec.longName(o));
     }
-    _ = T;
 }
 
 fn emitIf(w: *Writer, prefix: []const u8, candidate: []const u8) Writer.Error!void {

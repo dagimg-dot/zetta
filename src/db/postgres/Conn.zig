@@ -540,7 +540,7 @@ fn protocolError(st: *State, diag: *Diagnostic, tag: u8) Error {
 fn serverError(diag: *Diagnostic, body: []const u8, query_text: ?[]const u8, fallback: Error) Error {
     const notice = wire.Notice.parse(body);
     var w: std.Io.Writer = .fixed(&diag.buf);
-    notice.format(query_text, &w) catch {};
+    notice.format(query_text, &w) catch {}; // A message longer than the buffer is shown cut short.
     diag.len = std.mem.trimEnd(u8, w.buffered(), "\n").len;
     if (mem.eql(u8, notice.code, "25006")) return error.ReadOnly;
     // query_canceled: zetta never cancels, so this is statement_timeout firing.
@@ -550,15 +550,17 @@ fn serverError(diag: *Diagnostic, body: []const u8, query_text: ?[]const u8, fal
 
 pub fn close(self: *Conn) void {
     const st = self.state;
-    if (!st.broken) {
-        st.out.terminate(st.gpa) catch {};
-        st.send() catch {};
-        if (st.use_tls) {
-            st.tls_client.end() catch {};
-            st.net_writer.interface.flush() catch {};
-        }
-    }
+    if (!st.broken) goodbye(st) catch |err| log.debug("closing without a goodbye: {t}", .{err});
     st.destroy();
+}
+
+/// Lets the server end the session cleanly instead of logging a lost connection.
+fn goodbye(st: *State) !void {
+    try st.out.terminate(st.gpa);
+    try st.send();
+    if (!st.use_tls) return;
+    try st.tls_client.end();
+    try st.net_writer.interface.flush();
 }
 
 pub fn healthy(self: *Conn) bool {

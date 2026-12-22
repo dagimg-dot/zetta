@@ -74,7 +74,7 @@ fn renderCommand(comptime Root: type, comptime T: type, comptime name: ?[]const 
         }
     }
 
-    const positionals = comptime filter(T, spec.options(T), .positional);
+    const positionals = comptime filter(spec.options(T), .positional);
     if (positionals.len > 0) {
         try w.writeByte('\n');
         try style.heading(w, "Arguments:");
@@ -82,14 +82,14 @@ fn renderCommand(comptime Root: type, comptime T: type, comptime name: ?[]const 
         try renderOptions(T, positionals, long, w, style);
     }
 
-    const own = comptime filter(T, spec.options(T), .flag) ++ builtinFlags(name == null);
+    const own = comptime filter(spec.options(T), .flag) ++ builtinFlags(name == null);
     try w.writeByte('\n');
     try style.heading(w, "Options:");
     try w.writeByte('\n');
     try renderOptions(T, own, long, w, style);
 
     if (name != null) {
-        const global = comptime filter(Root, spec.globals(Root), .flag);
+        const global = comptime filter(spec.globals(Root), .flag);
         if (global.len > 0) {
             try w.writeByte('\n');
             try style.heading(w, "Global options:");
@@ -112,8 +112,7 @@ fn renderCommand(comptime Root: type, comptime T: type, comptime name: ?[]const 
 
 const Kind = enum { positional, flag };
 
-fn filter(comptime T: type, comptime opts: []const Option, comptime kind: Kind) []const Option {
-    _ = T;
+fn filter(comptime opts: []const Option, comptime kind: Kind) []const Option {
     comptime {
         var out: []const Option = &.{};
         for (opts) |o| {

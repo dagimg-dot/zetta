@@ -96,7 +96,7 @@ pub fn percentDecode(arena: Allocator, s: []const u8) Allocator.Error![]u8 {
     while (i < s.len) : (i += 1) {
         if (s[i] == '+') {
             out[n] = ' ';
-        } else if (s[i] == '%' and i + 2 < s.len + 0 and isHex(s[i + 1]) and isHex(s[i + 2])) {
+        } else if (s[i] == '%' and i + 2 < s.len and isHex(s[i + 1]) and isHex(s[i + 2])) {
             out[n] = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch unreachable;
             i += 2;
         } else {

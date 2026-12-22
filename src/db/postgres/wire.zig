@@ -99,7 +99,6 @@ pub const Out = struct {
         o.finish(at);
     }
 
-    /// Parse, Bind (text parameters, text results), Describe portal, Execute, Sync.
     /// Parse, Bind, Describe, Execute and Sync for the unnamed statement. A nonzero `max_rows`
     /// makes Postgres stop there and send PortalSuspended instead of CommandComplete.
     pub fn extendedQuery(o: *Out, gpa: Allocator, sql: []const u8, params: []const ?[]const u8, max_rows: u32) Allocator.Error!void {

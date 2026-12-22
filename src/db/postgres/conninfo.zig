@@ -105,7 +105,7 @@ pub const ErrorText = struct {
 
     fn set(e: *ErrorText, comptime fmt: []const u8, args: anytype) Error {
         var w: std.Io.Writer = .fixed(&e.buf);
-        w.print(fmt, args) catch {};
+        w.print(fmt, args) catch {}; // A message longer than the buffer is shown cut short.
         e.len = w.end;
         return error.InvalidConnInfo;
     }

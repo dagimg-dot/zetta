@@ -29,8 +29,8 @@ pub fn usageError(ctx: *Context, comptime fmt: []const u8, args: anytype) cli.Ex
 }
 
 fn printError(ctx: *Context, comptime fmt: []const u8, args: anytype) void {
-    ctx.stderr.print("error: " ++ fmt ++ "\n", args) catch {};
-    ctx.stderr.flush() catch {};
+    ctx.stderr.print("error: " ++ fmt ++ "\n", args) catch {}; // stderr is best effort.
+    ctx.stderr.flush() catch {}; // As above.
 }
 
 pub const Opened = union(enum) { ok: db.Adapter, exit: cli.ExitCode };

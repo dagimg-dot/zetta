@@ -18,7 +18,7 @@ pub fn set(d: *Diagnostic, text: []const u8) void {
 
 pub fn print(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
     var w: std.Io.Writer = .fixed(&d.buf);
-    w.print(fmt, args) catch {};
+    w.print(fmt, args) catch {}; // A message longer than the buffer is shown cut short.
     d.len = w.end;
 }
 

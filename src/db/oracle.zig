@@ -169,7 +169,7 @@ test "the native adapter and libpq return identical results" {
             }
         }
     }
-    _ = native.query(arena_state.allocator(), "drop schema zetta_oracle cascade", .{}, &diag) catch {};
+    _ = native.query(arena_state.allocator(), "drop schema zetta_oracle cascade", .{}, &diag) catch {}; // `setup` drops a leftover.
     try testing.expectEqual(0, failures);
 }
 
@@ -186,7 +186,7 @@ test "the catalog, columns and browse calls agree too" {
     const arena = arena_state.allocator();
     var diag: Diagnostic = .{};
     _ = try native.query(arena, setup, .{}, &diag);
-    defer _ = native.query(arena, "drop schema zetta_oracle cascade", .{}, &diag) catch {};
+    defer _ = native.query(arena, "drop schema zetta_oracle cascade", .{}, &diag) catch {}; // `setup` drops a leftover.
 
     const ref: types.TableRef = .{ .schema = "zetta_oracle", .table = "u" };
     const cn = try native.columns(arena, ref, &diag);
