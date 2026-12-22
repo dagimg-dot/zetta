@@ -82,7 +82,9 @@ const State = struct {
     /// Messages bigger than `inline_max` land here.
     big: std.ArrayList(u8) = .empty,
     type_names: std.AutoHashMapUnmanaged(u32, []u8) = .empty,
-    statement_timeout: StatementTimeout = .default,
+    /// The session's statement_timeout, or null when zetta left it at the session's default.
+    /// Remembered so an unchanged budget costs no round trip.
+    statement_timeout: ?u32 = null,
     net_rbuf: [buf_len]u8,
     net_wbuf: [buf_len]u8,
     tls_rbuf: [buf_len + inline_max]u8,
@@ -130,15 +132,6 @@ const State = struct {
         s.stream.close(s.io);
         s.gpa.destroy(s);
     }
-};
-
-/// What zetta last did to the session's statement_timeout, so an unchanged budget costs no round trip.
-const StatementTimeout = union(enum) {
-    /// Never set by zetta: whatever the server, database or role says.
-    default,
-    ms: u32,
-    /// Set by zetta, then caller SQL ran, and that can hold a SET of its own.
-    unsure,
 };
 
 const Ssl = enum { off, if_offered, required };
@@ -540,11 +533,6 @@ pub fn healthy(self: *Conn) bool {
     return !self.state.broken;
 }
 
-/// A pooled connection must not carry one request's open transaction into the next.
-pub fn inTransaction(self: *Conn) bool {
-    return self.state.txn_status != 'I';
-}
-
 pub const Param = ?[]const u8;
 
 /// Runs `text` with the simple protocol (several statements allowed, the last
@@ -723,30 +711,34 @@ fn finishResult(arena: Allocator, fields: ?[]wire.Field, rows: []const types.Row
 
 /// Limits each statement that follows to `ms`, or with null puts back the session's default.
 pub fn statementTimeout(self: *Conn, arena: Allocator, ms: ?u32, diag: *Diagnostic) Error!void {
-    const st = self.state;
-    const want: StatementTimeout = if (ms) |v| .{ .ms = v } else .default;
-    if (std.meta.eql(st.statement_timeout, want)) return;
+    if (self.state.statement_timeout == ms) return;
     const text = if (ms) |v| try std.fmt.allocPrint(arena, "set statement_timeout = {d}", .{v}) else "reset statement_timeout";
     _ = try self.run(arena, text, null, 0, diag);
-    st.statement_timeout = want;
+    self.state.statement_timeout = ms;
 }
 
-/// Puts every setting back to its value at connect. A failure breaks the connection, so the
-/// pool replaces it rather than lend it out with settings the caller changed.
+/// Rolls back a transaction the request left open, whose locks and unsaved rows would otherwise
+/// carry over to whoever uses this connection next.
+pub fn endTransaction(self: *Conn, arena: Allocator) void {
+    if (!self.healthy() or self.state.txn_status == 'I') return;
+    self.cleanUp(arena, "rollback");
+}
+
+/// Puts the session back as it was at connect: settings, role, temporary tables, prepared
+/// statements and advisory locks.
 pub fn resetSession(self: *Conn, arena: Allocator) void {
     if (!self.healthy()) return;
-    var diag: Diagnostic = .{};
-    _ = self.run(arena, "reset all", null, 0, &diag) catch |err| {
-        log.warn("could not reset the session, closing the connection: {t}: {s}", .{ err, diag.message() });
-        self.state.broken = true;
-        return;
-    };
-    self.state.statement_timeout = .default;
+    self.cleanUp(arena, "discard all");
+    self.state.statement_timeout = null;
 }
 
-/// Records that caller SQL ran, which may have changed statement_timeout behind zetta's back.
-pub fn callerSqlRan(self: *Conn) void {
-    if (self.state.statement_timeout != .default) self.state.statement_timeout = .unsure;
+/// A failure breaks the connection, so the pool replaces it rather than lend it out as it is.
+fn cleanUp(self: *Conn, arena: Allocator, text: []const u8) void {
+    var diag: Diagnostic = .{};
+    _ = self.run(arena, text, null, 0, &diag) catch |err| {
+        log.warn("{s} failed, closing the connection: {t}: {s}", .{ text, err, diag.message() });
+        self.state.broken = true;
+    };
 }
 
 /// Names for types outside the built-in table (enums, domains, extensions), cached per connection.

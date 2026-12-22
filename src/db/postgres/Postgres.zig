@@ -123,9 +123,7 @@ fn info(ptr: *anyopaque) Adapter.Info {
 fn run(self: *Postgres, arena: Allocator, text: []const u8, params: ?[]const Conn.Param, max_rows: usize, diag: *Diagnostic) types.Error!types.ResultSet {
     const lease = try self.pool.acquire(diag);
     defer lease.release();
-    const conn = &lease.conn.conn;
-    defer endTransaction(conn, arena);
-    return conn.run(arena, text, params, max_rows, diag);
+    return lease.conn.conn.run(arena, text, params, max_rows, diag);
 }
 
 /// How `runBudgeted` sends the text.
@@ -136,12 +134,17 @@ const How = union(enum) {
     query: struct { one_statement: bool },
 };
 
-/// Browse and query: applies their budget and limits, then ends the request as `endRequest` does.
+/// Browse, count and query: applies their budget and limits. Each request stands alone, so what
+/// its SQL left open is rolled back, and after caller SQL, which can hold a SET of any kind, the
+/// whole session is put back. In read-only mode that also keeps default_transaction_read_only on.
 fn runBudgeted(self: *Postgres, arena: Allocator, text: []const u8, how: How, limits: types.Limits, budget_ms: ?u32, caller_sql: bool, diag: *Diagnostic) types.Error!types.ResultSet {
     const lease = try self.pool.acquire(diag);
     defer lease.release();
     const conn = &lease.conn.conn;
-    defer self.endRequest(conn, arena, caller_sql);
+    defer {
+        conn.endTransaction(arena);
+        if (caller_sql) conn.resetSession(arena);
+    }
     try conn.statementTimeout(arena, budget_ms, diag);
     const res = switch (how) {
         .params => |p| conn.runLimited(arena, text, p, limits, diag),
@@ -153,37 +156,9 @@ fn runBudgeted(self: *Postgres, arena: Allocator, text: []const u8, how: How, li
     };
 }
 
-/// Caller SQL can hold any statement. After it zetta stops trusting the statement_timeout it
-/// set, and in read-only mode resets the session, since a SET or set_config() would otherwise
-/// leave default_transaction_read_only off for whoever uses the connection next.
-fn endRequest(self: *Postgres, conn: *Conn, arena: Allocator, caller_sql: bool) void {
-    endTransaction(conn, arena);
-    if (!caller_sql) return;
-    if (self.read_only) conn.resetSession(arena) else conn.callerSqlRan();
-}
-
-/// Each request stands alone: a BEGIN without COMMIT would otherwise hold its
-/// locks on a pooled connection and leak into whoever uses it next.
-fn endTransaction(conn: *Conn, arena: Allocator) void {
-    if (!conn.healthy() or !conn.inTransaction()) return;
-    var scratch: Diagnostic = .{};
-    // A failed rollback leaves the connection broken, and the pool replaces broken ones.
-    _ = conn.run(arena, "rollback", null, 0, &scratch) catch {};
-}
-
 fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diagnostic) types.Error!u64 {
     const self = from(ptr);
-    const lease = try self.pool.acquire(diag);
-    defer lease.release();
-    const conn = &lease.conn.conn;
-    defer self.endRequest(conn, arena, nonEmpty(req.filter));
-
-    // statement_timeout = 0 would mean no limit at all.
-    const budget = @max(req.budget_ms, 1);
-    _ = try conn.run(arena, "begin", null, 0, diag);
-    _ = try conn.run(arena, try std.fmt.allocPrint(arena, "set local statement_timeout = {d}", .{budget}), null, 0, diag);
-
-    const exists = try conn.run(arena, sql.relation_exists, &.{ req.table.schema, req.table.table }, 1, diag);
+    const exists = try self.run(arena, sql.relation_exists, &.{ req.table.schema, req.table.table }, 1, diag);
     if (exists.rows.len == 0) {
         diag.print("no table named {s}.{s}", .{ req.table.schema, req.table.table });
         return error.NotFound;
@@ -195,11 +170,9 @@ fn count(ptr: *anyopaque, arena: Allocator, req: types.CountRequest, diag: *Diag
     w.print("select count(*) from {s}.{s}", .{ try quoteIdent(arena, req.table.schema), try quoteIdent(arena, req.table.table) }) catch return error.OutOfMemory;
     builder.writeWhere(w, req.filter, compiled.where) catch return error.OutOfMemory;
     // The extended protocol takes exactly one statement, so the filter cannot smuggle in another.
-    const res = conn.run(arena, text.written(), try bindParams(arena, compiled.params), 1, diag) catch |err| {
-        if (err == error.Timeout) diag.print("counting took longer than the {d} ms budget", .{budget});
-        return err;
-    };
-    _ = try conn.run(arena, "commit", null, 0, diag);
+    const how: How = .{ .params = try bindParams(arena, compiled.params) };
+    // statement_timeout = 0 would mean no limit at all.
+    const res = try self.runBudgeted(arena, text.written(), how, .{ .max_rows = 1 }, @max(req.budget_ms, 1), nonEmpty(req.filter), diag);
 
     const cell = if (res.rows.len == 1) res.rows[0][0] else null;
     return std.fmt.parseInt(u64, cell orelse "", 10) catch {

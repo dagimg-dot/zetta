@@ -78,12 +78,14 @@ const Outcome = union(enum) {
     err: struct { kind: types.Error, message: []const u8 },
 };
 
-fn runOne(a: Adapter, arena: std.mem.Allocator, case: Case, exact_count: bool, rollback_after: bool) !Outcome {
+fn runOne(a: Adapter, arena: std.mem.Allocator, case: Case, exact_count: bool, reset_after: bool) !Outcome {
     var diag: Diagnostic = .{};
-    // The native adapter ends any transaction a request leaves open; give libpq the same rule.
-    defer if (rollback_after) {
+    // The native adapter hands the next request a fresh session; give libpq the same rule.
+    defer if (reset_after) {
         var scratch: Diagnostic = .{};
+        // A session left dirty shows up as a difference in the cases after it.
         _ = a.query(arena, "rollback", .{}, &scratch) catch {};
+        _ = a.query(arena, "discard all", .{}, &scratch) catch {};
     };
     const res = a.query(arena, case.sql, .{ .max_rows = case.max_rows, .exact_count = exact_count }, &diag) catch |err| {
         return .{ .err = .{ .kind = err, .message = try arena.dupe(u8, diag.message()) } };

@@ -202,6 +202,7 @@ const cases = [_]Case{
     .{ .name = "a builder value is only ever a value, so injected SQL matches nothing and changes nothing", .check = builderInjection },
     .{ .name = "a builder naming an unknown column is the database's own query error", .check = builderUnknownColumn },
     .{ .name = "a transaction left open ends with its request, rolled back, whether its SQL ran or failed", .check = openTransaction },
+    .{ .name = "what one request sets on its session is gone for the next", .check = sessionReset, .only = .postgres },
     .{ .name = "COPY FROM STDIN fails with the reason, as one statement or in a script, and the connection goes on", .check = copyFromStdin, .only = .postgres },
     .{ .name = "a bad statement is QueryFailed with the database's message", .check = badStatement },
 };
@@ -840,6 +841,29 @@ fn openTransaction(t: *Fixture) !void {
     try testing.expectEqualStrings("beta", res.rows[1][0].?);
     // and the connection takes a new one
     _ = try a.query(arena, "begin; commit", .{}, diag);
+}
+
+fn sessionReset(t: *Fixture) !void {
+    const probe = "select current_user = session_user, current_setting('search_path'), current_setting('statement_timeout'), to_regclass('pg_temp.scratch') is null";
+    const before = (try t.adapter.query(t.arena, probe, .{}, &t.diag)).rows[0];
+    for ([_][]const u8{
+        "set role pg_monitor",
+        "set session authorization pg_monitor",
+        "set search_path to pg_catalog",
+        "set statement_timeout = 1234",
+        "create temp table scratch (x integer)",
+    }) |text| {
+        _ = try t.adapter.query(t.arena, text, .{}, &t.diag);
+        const after = (try t.adapter.query(t.arena, probe, .{}, &t.diag)).rows[0];
+        errdefer std.debug.print("after {s}\n", .{text});
+        for (before, after) |want, got| try testing.expectEqualStrings(want.?, got.?);
+    }
+    // A raw filter is the caller's SQL as well.
+    const items = t.table("items");
+    _ = try t.adapter.browse(t.arena, .{ .table = items, .filter = "set_config('role', 'pg_monitor', false) is not null" }, &t.diag);
+    try testing.expectEqual(3, (try t.adapter.browse(t.arena, .{ .table = items }, &t.diag)).rows.len);
+    _ = try t.adapter.count(t.arena, .{ .table = items, .filter = "set_config('role', 'pg_monitor', false) is not null" }, &t.diag);
+    try testing.expectEqual(3, try t.adapter.count(t.arena, .{ .table = items }, &t.diag));
 }
 
 fn copyFromStdin(t: *Fixture) !void {
