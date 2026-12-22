@@ -233,48 +233,33 @@ fn signInPage(arena: Allocator, req: *Request, status: std.http.Status, notice: 
 }
 
 fn meta(ctx: *const Context, arena: Allocator, req: *Request) !std.http.Status {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.meta(&out.writer, .{ .name = ctx.name, .version = ctx.version, .info = ctx.adapter.info() });
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.meta, .{render.json.Meta{ .name = ctx.name, .version = ctx.version, .info = ctx.adapter.info() }});
 }
 
 fn catalog(ctx: *const Context, arena: Allocator, req: *Request) !std.http.Status {
     var diag: db.Diagnostic = .{};
     const cat = ctx.adapter.catalog(arena, &diag) catch |err| return dbFail(req, err, &diag);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.catalog(&out.writer, cat);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.catalog, .{cat});
 }
 
 fn functions(ctx: *const Context, arena: Allocator, req: *Request) !std.http.Status {
     var diag: db.Diagnostic = .{};
     const fns = ctx.adapter.functions(arena, &diag) catch |err| return dbFail(req, err, &diag);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.functions(&out.writer, fns);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.functions, .{fns});
 }
 
 fn columns(ctx: *const Context, arena: Allocator, req: *Request, query_string: []const u8) !std.http.Status {
     const table = try tableRef(arena, query_string) orelse return fail(req, .bad_request, "bad_request", "schema and table are required");
     var diag: db.Diagnostic = .{};
     const cols = ctx.adapter.columns(arena, table, &diag) catch |err| return dbFail(req, err, &diag);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.columns(&out.writer, cols);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.columns, .{cols});
 }
 
 fn tableDetail(ctx: *const Context, arena: Allocator, req: *Request, query_string: []const u8) !std.http.Status {
     const ref = try tableRef(arena, query_string) orelse return fail(req, .bad_request, "bad_request", "schema and table are required");
     var diag: db.Diagnostic = .{};
     const d = ctx.adapter.detail(arena, ref, &diag) catch |err| return dbFail(req, err, &diag);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.tableDetail(&out.writer, d);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.tableDetail, .{d});
 }
 
 fn functionDetail(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !std.http.Status {
@@ -284,10 +269,7 @@ fn functionDetail(ctx: *const Context, arena: Allocator, req: *Request, q: []con
     const arguments = try http.queryParam(arena, q, "args") orelse "";
     var diag: db.Diagnostic = .{};
     const d = ctx.adapter.function(arena, .{ .schema = schema, .name = name, .arguments = arguments }, &diag) catch |err| return dbFail(req, err, &diag);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.functionDetail(&out.writer, d);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.functionDetail, .{d});
 }
 
 fn count(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !std.http.Status {
@@ -304,10 +286,7 @@ fn count(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !s
         .builder = src.builder,
     }, &diag) catch |err| return dbFail(req, err, &diag);
     const elapsed: u64 = @intCast(@max(0, started.untilNow(ctx.io, .awake).toNanoseconds()));
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.count(&out.writer, n, elapsed);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.count, .{ n, elapsed });
 }
 
 fn browse(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !std.http.Status {
@@ -366,10 +345,7 @@ fn compile(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) 
         .bad => |message| return fail(req, .bad_request, "bad_request", message),
     };
     const compiled = try db.builder.compile(arena, b, ctx.adapter.info().dialect, .display);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try render.json.compiled(&out.writer, compiled.where, compiled.order);
-    try http.respondJson(req, .ok, out.written());
-    return .ok;
+    return respond(arena, req, render.json.compiled, .{ compiled.where, compiled.order });
 }
 
 fn query(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !std.http.Status {
@@ -403,6 +379,14 @@ fn query(ctx: *const Context, arena: Allocator, req: *Request, q: []const u8) !s
 fn extendedBudget(limit: ?u32) ?u32 {
     const ms = limit orelse return null;
     return @max(ms, @min(ms *| 10, 600_000));
+}
+
+/// Answers 200 with the JSON that `write` makes of `args`.
+fn respond(arena: Allocator, req: *Request, comptime write: anytype, args: anytype) !std.http.Status {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try @call(.auto, write, .{&out.writer} ++ args);
+    try http.respondJson(req, .ok, out.written());
+    return .ok;
 }
 
 /// Writes the JSON straight to the socket in chunks, so a large result is never also held as one
