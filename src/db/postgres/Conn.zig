@@ -39,7 +39,7 @@ pub const Roots = struct {
         const now = Io.Clock.real.now(io);
         const path: ?[]const u8 = if (source) |s| (if (mem.eql(u8, s, "system")) null else s) else null;
         if (path) |p| {
-            r.bundle.addCertsFromFilePathAbsolute(gpa, io, now, p) catch |err| {
+            r.bundle.addCertsFromFilePath(gpa, io, now, .cwd(), p) catch |err| {
                 diag.print("could not read root certificate file \"{s}\": {t}", .{ p, err });
                 return error.ConnectFailed;
             };
@@ -782,6 +782,24 @@ test "container names with underscores are looked up, as libpq does" {
         try std.testing.expectEqualStrings(host, (try hostName(host)).bytes);
     for ([_][]const u8{ "", ".", "a..b", ".db", "has space", "semi;colon", "a" ** 64, ("a" ** 63 ++ ".") ** 4 }) |host|
         try std.testing.expectError(error.InvalidHostName, hostName(host));
+}
+
+test "a root certificate file may be named relative to the working directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "roots.pem", .data = "" });
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/roots.pem", .{tmp.sub_path});
+
+    var diag: Diagnostic = .{};
+    var roots: Roots = .{};
+    defer roots.deinit(gpa);
+    try std.testing.expectError(error.ConnectFailed, roots.ensure(gpa, io, "no-such-roots.pem", &diag));
+    try std.testing.expectEqualStrings("could not read root certificate file \"no-such-roots.pem\": FileNotFound", diag.message());
+    try roots.ensure(gpa, io, path, &diag);
+    try std.testing.expect(roots.loaded);
 }
 
 test "a host that never answers fails after connect_timeout instead of hanging" {
