@@ -171,6 +171,7 @@ fn attempt(config: Config, ssl: Ssl, diag: *Diagnostic) AttemptError!Conn {
     const s = config.settings;
 
     const stream = try openSocket(io, s, diag);
+    if (s.host != null) noticeDeadPeers(stream);
     const st = gpa.create(State) catch {
         stream.close(io);
         return error.OutOfMemory;
@@ -250,6 +251,36 @@ fn settle(io: Io, race: *Io.Select(Dial)) void {
         .stream => |result| if (result) |stream| stream.close(io) else |_| {},
         .timer => {},
     };
+}
+
+/// Without these, a server that vanishes, as behind a dropped VPN, holds a request that has no time
+/// limit for a quarter of an hour. Its kernel answers the probes, so a slow query is left alone.
+///
+/// Not on Windows: std.Io drives sockets there through AFD, and keeps its socket option call private.
+fn noticeDeadPeers(stream: Io.net.Stream) void {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+    const SO = std.posix.SO;
+    const TCP = std.posix.TCP;
+    const tcp = std.posix.IPPROTO.TCP;
+    const options: []const struct { i32, u32, c_int } = switch (builtin.os.tag) {
+        .linux => &.{
+            .{ std.posix.SOL.SOCKET, SO.KEEPALIVE, 1 },
+            .{ tcp, TCP.KEEPIDLE, 30 },
+            .{ tcp, TCP.KEEPINTVL, 10 },
+            .{ tcp, TCP.KEEPCNT, 3 },
+            // Keepalive waits while sent data is unacknowledged; this bounds that wait, in ms.
+            .{ tcp, TCP.USER_TIMEOUT, 60_000 },
+        },
+        .macos => &.{ .{ std.posix.SOL.SOCKET, SO.KEEPALIVE, 1 }, .{ tcp, TCP.KEEPALIVE, 30 } },
+        else => comptime unreachable,
+    };
+    for (options) |option| {
+        const level, const name, const value = option;
+        // Called directly because std.posix treats EINVAL as impossible, and macOS returns it for
+        // a connection the server has already closed.
+        const rc = std.posix.system.setsockopt(stream.socket.handle, level, name, &value, @sizeOf(c_int));
+        if (std.posix.errno(rc) != .SUCCESS) log.debug("could not set socket option {d}: {t}", .{ name, std.posix.errno(rc) });
+    }
 }
 
 fn dial(io: Io, s: *const Settings, host: []const u8, diag: *Diagnostic) Error!Io.net.Stream {
@@ -549,30 +580,114 @@ pub fn alive(self: *Conn) bool {
 
 pub const Param = ?[]const u8;
 
-/// Runs `text` with the simple protocol (several statements allowed, the last
-/// result wins) or, with `params`, as one statement with the extended protocol.
+/// How long zetta's own statements may take: settings and rollbacks are immediate, while a catalog
+/// read can be long in a huge database or wait behind a migration's locks.
+const housekeeping_wait_ms = 10_000;
+const catalog_wait_ms = 60_000;
+
+/// Runs one of zetta's own statements: `text` through the simple protocol or, with `params`,
+/// through the extended one.
 pub fn run(self: *Conn, arena: Allocator, text: []const u8, params: ?[]const Param, max_rows: usize, diag: *Diagnostic) Error!types.ResultSet {
-    return self.exec(arena, text, params, .{ .max_rows = max_rows }, .as_given, diag);
+    return self.exec(catalog_wait_ms, .{ .arena = arena, .text = text, .params = params, .limits = .{ .max_rows = max_rows }, .script = .as_given, .diag = diag });
 }
 
-/// As `run`, keeping only what `limits` allow.
+/// Runs `text` with the simple protocol (several statements allowed, the last result wins) or,
+/// with `params`, as one statement with the extended protocol, keeping only what `limits` allow.
 pub fn runLimited(self: *Conn, arena: Allocator, text: []const u8, params: ?[]const Param, limits: types.Limits, diag: *Diagnostic) Error!types.ResultSet {
-    return self.exec(arena, text, params, limits, .as_given, diag);
+    return self.exec(self.callerWait(text), .{ .arena = arena, .text = text, .params = params, .limits = limits, .script = .as_given, .diag = diag });
 }
 
 /// Caller SQL. One statement goes through the extended protocol, so without `exact_count` it
 /// can stop one row past `max_rows`. Text that holds several runs as a script, or with
 /// `one_statement` is refused.
 pub fn query(self: *Conn, arena: Allocator, text: []const u8, limits: types.Limits, one_statement: bool, diag: *Diagnostic) Error!types.ResultSet {
-    if (one_statement) return self.exec(arena, text, &.{}, limits, .refuse, diag);
-    if (limits.exact_count) return self.exec(arena, text, null, limits, .as_given, diag);
-    return self.exec(arena, text, &.{}, limits, .fall_back, diag);
+    const wait = self.callerWait(text);
+    if (one_statement) return self.exec(wait, .{ .arena = arena, .text = text, .params = &.{}, .limits = limits, .script = .refuse, .diag = diag });
+    if (limits.exact_count) return self.exec(wait, .{ .arena = arena, .text = text, .params = null, .limits = limits, .script = .as_given, .diag = diag });
+    return self.exec(wait, .{ .arena = arena, .text = text, .params = &.{}, .limits = limits, .script = .fall_back, .diag = diag });
+}
+
+fn housekeep(self: *Conn, arena: Allocator, text: []const u8, diag: *Diagnostic) Error!void {
+    _ = try self.exec(housekeeping_wait_ms, .{ .arena = arena, .text = text, .params = null, .limits = .{ .max_rows = 0 }, .script = .as_given, .diag = diag });
+}
+
+/// How long to wait for caller SQL, or null for as long as it takes. Postgres stops a statement at
+/// its statement_timeout, so silence well past that means the server is not answering at all.
+fn callerWait(self: *Conn, text: []const u8) ?i64 {
+    return waitFor(self.state.statement_timeout orelse return null, text);
+}
+
+const answer_grace_ms = 5_000;
+
+/// Postgres times each statement of a script on its own and may answer only at the end, so the
+/// wait allows for as many as the semicolons could separate. SQL that sets the limit itself is
+/// not second-guessed.
+fn waitFor(budget_ms: u32, text: []const u8) ?i64 {
+    if (std.ascii.indexOfIgnoreCase(text, "statement_timeout") != null) return null;
+    const statements = mem.count(u8, mem.trimEnd(u8, text, "; \t\r\n"), ";") + 1;
+    return @as(i64, budget_ms) *| @as(i64, @intCast(statements)) +| answer_grace_ms;
+}
+
+const Answer = union(enum) {
+    result: Error!types.ResultSet,
+    timer: Io.Cancelable!void,
+};
+
+/// `exchange` with these arguments, given up after `wait_ms`. The abandoned connection is left
+/// broken, since its answer may still arrive.
+fn exec(self: *Conn, wait_ms: ?i64, args: Exchange) Error!types.ResultSet {
+    const st = self.state;
+    const ms = wait_ms orelse return exchange(self, args);
+    var buffer: [2]Answer = undefined;
+    var race: Io.Select(Answer) = .init(st.io, &buffer);
+    race.concurrent(.timer, Io.sleep, .{ st.io, .fromMilliseconds(ms), .awake }) catch |err| {
+        log.debug("waiting without a limit: {t}", .{err});
+        return exchange(self, args);
+    };
+    race.concurrent(.result, exchange, .{ self, args }) catch |err| {
+        log.debug("waiting without a limit: {t}", .{err});
+        race.cancelDiscard();
+        return exchange(self, args);
+    };
+    const first = race.await() catch null; // Canceled, which ends the exchange as the timer does.
+    if (first) |answer| if (answer == .result) {
+        race.cancelDiscard();
+        return answer.result;
+    };
+    // The canceled exchange writes its own failure into the diagnostic, so it must end first.
+    while (race.cancel()) |loser| {
+        // It may have finished as the timer went off.
+        if (loser == .result and !st.broken) return loser.result;
+    }
+    st.broken = true;
+    if (first == null) args.diag.set("the request was canceled") else args.diag.print("the server did not answer within {d} s, so zetta closed the connection", .{@divTrunc(ms, 1000)});
+    return error.Timeout;
 }
 
 /// What to do when Postgres will not prepare the text as one statement.
 const Script = enum { as_given, fall_back, refuse };
 
-fn exec(self: *Conn, arena: Allocator, text: []const u8, params: ?[]const Param, limits: types.Limits, script: Script, diag: *Diagnostic) Error!types.ResultSet {
+const Exchange = struct {
+    arena: Allocator,
+    text: []const u8,
+    params: ?[]const Param,
+    limits: types.Limits,
+    script: Script,
+    diag: *Diagnostic,
+};
+
+/// Sends one request and reads its whole answer.
+fn exchange(self: *Conn, args: Exchange) Error!types.ResultSet {
+    return self.converse(args) catch |err| {
+        // Whatever ran out of memory, part of the answer may be left unread.
+        if (err == error.OutOfMemory) self.state.broken = true;
+        return err;
+    };
+}
+
+fn converse(self: *Conn, args: Exchange) Error!types.ResultSet {
+    const arena, const text, const params = .{ args.arena, args.text, args.params };
+    const limits, const script, const diag = .{ args.limits, args.script, args.diag };
     const st = self.state;
     defer trimBig(&st.big, st.gpa);
     if (mem.indexOfScalar(u8, text, 0) != null) {
@@ -678,7 +793,7 @@ fn exec(self: *Conn, arena: Allocator, text: []const u8, params: ?[]const Param,
     }
     if (failure) |err| return err;
     // Parse refused the text before anything ran, so sending it again as a script is safe.
-    if (as_script) return self.exec(arena, text, null, limits, .as_given, diag);
+    if (as_script) return self.exchange(.{ .arena = arena, .text = text, .params = null, .limits = limits, .script = .as_given, .diag = diag });
 
     for (@constCast(last.columns), last_oids) |*col, oid| {
         if (col.type_name.len == 0) col.type_name = try self.typeName(arena, oid, diag);
@@ -726,8 +841,7 @@ fn finishResult(arena: Allocator, fields: ?[]wire.Field, rows: []const types.Row
 /// Limits each statement that follows to `ms`, or with null puts back the session's default.
 pub fn statementTimeout(self: *Conn, arena: Allocator, ms: ?u32, diag: *Diagnostic) Error!void {
     if (self.state.statement_timeout == ms) return;
-    const text = if (ms) |v| try std.fmt.allocPrint(arena, "set statement_timeout = {d}", .{v}) else "reset statement_timeout";
-    _ = try self.run(arena, text, null, 0, diag);
+    try self.housekeep(arena, if (ms) |v| try std.fmt.allocPrint(arena, "set statement_timeout = {d}", .{v}) else "reset statement_timeout", diag);
     self.state.statement_timeout = ms;
 }
 
@@ -749,7 +863,7 @@ pub fn resetSession(self: *Conn, arena: Allocator) void {
 /// A failure breaks the connection, so the pool replaces it rather than lend it out as it is.
 fn cleanUp(self: *Conn, arena: Allocator, text: []const u8) void {
     var diag: Diagnostic = .{};
-    _ = self.run(arena, text, null, 0, &diag) catch |err| {
+    self.housekeep(arena, text, &diag) catch |err| {
         log.warn("{s} failed, closing the connection: {t}: {s}", .{ text, err, diag.message() });
         self.state.broken = true;
     };
@@ -762,7 +876,7 @@ fn typeName(self: *Conn, arena: Allocator, oid: u32, diag: *Diagnostic) Error![]
     if (st.type_names.get(oid)) |name| return arena.dupe(u8, name);
     var oid_buf: [16]u8 = undefined;
     const oid_text = std.fmt.bufPrint(&oid_buf, "{d}", .{oid}) catch unreachable;
-    const res = try self.run(arena, sql.type_name_lookup, &.{oid_text}, 1, diag);
+    const res = try self.exchange(.{ .arena = arena, .text = sql.type_name_lookup, .params = &.{oid_text}, .limits = .{ .max_rows = 1 }, .script = .as_given, .diag = diag });
     const name = if (res.rows.len == 1) res.rows[0][0] orelse "unknown" else "unknown";
     const owned = try st.gpa.dupe(u8, name);
     st.type_names.put(st.gpa, oid, owned) catch {
@@ -790,6 +904,93 @@ test "container names with underscores are looked up, as libpq does" {
         try std.testing.expectError(error.InvalidHostName, hostName(host));
 }
 
+fn testSettings(port: u16) Settings {
+    return .{
+        .host = "127.0.0.1",
+        .hostaddr = null,
+        .socket_dirs = &.{},
+        .port = port,
+        .user = "u",
+        .password = null,
+        .dbname = "d",
+        .sslmode = .disable,
+        .sslrootcert = null,
+        .channel_binding_required = false,
+        .application_name = "zetta",
+        .options = null,
+        .connect_timeout_s = 1,
+        .read_only = false,
+    };
+}
+
+/// Lets one client in, then says nothing more until the client hangs up.
+fn serveSilence(io: Io, server: *Io.net.Server) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var buf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &buf);
+    // AuthenticationOk, then ReadyForQuery.
+    try writer.interface.writeAll("R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I");
+    try writer.interface.flush();
+    var rbuf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    _ = try reader.interface.discardRemaining();
+}
+
+test "a server that goes silent fails the request past its limit and gives up the connection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const local = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try local.listen(io, .{});
+    defer server.deinit(io);
+    var silence = try io.concurrent(serveSilence, .{ io, &server });
+    defer silence.cancel(io) catch {}; // Only the client's side is under test.
+
+    const settings = testSettings(server.socket.address.getPort());
+    var roots: Roots = .{};
+    defer roots.deinit(gpa);
+    var diag: Diagnostic = .{};
+    var conn = try connect(.{ .gpa = gpa, .io = io, .settings = &settings, .roots = &roots }, &diag);
+    defer conn.close();
+    try std.testing.expect(conn.alive());
+
+    const started = Io.Clock.awake.now(io);
+    const args: Exchange = .{ .arena = arena_state.allocator(), .text = "select 1", .params = null, .limits = .{}, .script = .as_given, .diag = &diag };
+    try std.testing.expectError(error.Timeout, conn.exec(1000, args));
+    try std.testing.expect(started.durationTo(Io.Clock.awake.now(io)).toSeconds() < 5);
+    try std.testing.expectEqualStrings("the server did not answer within 1 s, so zetta closed the connection", diag.message());
+    try std.testing.expect(!conn.healthy());
+}
+
+test "the wait for caller SQL leaves room for every statement's own limit" {
+    try std.testing.expectEqual(3000 + answer_grace_ms, waitFor(3000, "select 1;\n"));
+    try std.testing.expectEqual(3 * 3000 + answer_grace_ms, waitFor(3000, "select 1; select 2; select 3"));
+    try std.testing.expectEqual(null, waitFor(3000, "SET Statement_Timeout = 0; select pg_sleep(60)"));
+}
+
+test "a TCP connection notices a server that vanished" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const local = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try local.listen(io, .{});
+    defer server.deinit(io);
+    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    noticeDeadPeers(stream);
+    for ([_]struct { i32, u32, c_int }{
+        .{ std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, 1 },
+        .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPIDLE, 30 },
+        .{ std.posix.IPPROTO.TCP, std.posix.TCP.USER_TIMEOUT, 60_000 },
+    }) |option| {
+        var value: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        try std.testing.expectEqual(0, std.posix.system.getsockopt(stream.socket.handle, option[0], option[1], @ptrCast(&value), &len));
+        try std.testing.expectEqual(option[2], value);
+    }
+}
+
 test "a root certificate file may be named relative to the working directory" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -809,7 +1010,7 @@ test "a root certificate file may be named relative to the working directory" {
 }
 
 test "a host that never answers fails after connect_timeout instead of hanging" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // Linux drops a SYN when the accept queue is full, as a firewall that drops packets does.
     const local = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -820,22 +1021,7 @@ test "a host that never answers fails after connect_timeout instead of hanging" 
     defer for (queued) |q| if (q) |stream| stream.close(io);
     queued[0] = try server.socket.address.connect(io, .{ .mode = .stream });
 
-    const settings: Settings = .{
-        .host = "127.0.0.1",
-        .hostaddr = null,
-        .socket_dirs = &.{},
-        .port = port,
-        .user = "u",
-        .password = null,
-        .dbname = "d",
-        .sslmode = .disable,
-        .sslrootcert = null,
-        .channel_binding_required = false,
-        .application_name = "zetta",
-        .options = null,
-        .connect_timeout_s = 1,
-        .read_only = false,
-    };
+    const settings = testSettings(port);
     var diag: Diagnostic = .{};
     const started = Io.Clock.awake.now(io);
     if (openSocket(io, &settings, &diag)) |stream| {

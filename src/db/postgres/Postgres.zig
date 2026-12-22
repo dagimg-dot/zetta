@@ -155,7 +155,8 @@ fn runBudgeted(self: *Postgres, arena: Allocator, text: []const u8, how: How, li
         .query => |q| conn.query(arena, text, limits, q.one_statement, diag),
     };
     return res catch |err| {
-        if (err == error.Timeout) if (budget_ms) |ms| diag.print("the statement ran past its {d} ms budget", .{ms});
+        // A broken connection means the server went silent, and the diagnostic already says so.
+        if (err == error.Timeout and conn.healthy()) if (budget_ms) |ms| diag.print("the statement ran past its {d} ms budget", .{ms});
         return err;
     };
 }
