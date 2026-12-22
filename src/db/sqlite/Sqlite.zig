@@ -40,8 +40,7 @@ pub fn open(gpa: Allocator, io: Io, target: Target, options: types.OpenOptions, 
     const owned = try gpa.dupeZ(u8, target.path);
     errdefer gpa.free(owned);
     const config: Conn.Config = .{ .path = owned, .uri = target.uri, .read_only = options.read_only };
-    // Each connection to ":memory:" would be its own empty database.
-    const size = if (std.mem.eql(u8, owned, ":memory:")) 1 else @max(options.pool_size, 1);
+    const size = if (Conn.isMemory(config)) 1 else @max(options.pool_size, 1);
 
     self.* = .{
         .gpa = gpa,
@@ -569,4 +568,18 @@ fn budgetError(err: types.Error, budget_ms: ?u32, diag: *Diagnostic) types.Error
 test "display name drops the directory and URI parameters" {
     try std.testing.expectEqualStrings("app.db", displayName("/srv/data/app.db", false));
     try std.testing.expectEqualStrings("conf", displayName("file:conf?mode=memory&cache=shared", true));
+}
+
+test "every spelling of an in-memory database keeps to one connection" {
+    for ([_]Target{
+        .{ .path = ":memory:", .uri = false },
+        .{ .path = "file::memory:", .uri = true },
+        .{ .path = "file:x?mode=memory", .uri = true },
+        .{ .path = "file:x?cache=private&mode=memory", .uri = true },
+    }) |target| {
+        var diag: Diagnostic = .{};
+        const self = try open(std.testing.allocator, std.testing.io, target, .{ .pool_size = 4 }, &diag);
+        defer self.adapter().deinit();
+        try std.testing.expectEqual(1, self.pool.conns.len);
+    }
 }

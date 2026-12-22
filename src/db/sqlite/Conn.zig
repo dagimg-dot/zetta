@@ -20,9 +20,11 @@ pub const Config = struct {
     read_only: bool,
 };
 
+/// Whether the database lives in the connection itself, so that a second one would be empty.
 pub fn isMemory(config: Config) bool {
-    return std.mem.eql(u8, config.path, ":memory:") or
-        (config.uri and std.mem.indexOf(u8, config.path, "mode=memory") != null);
+    if (!config.uri) return std.mem.eql(u8, config.path, ":memory:");
+    return std.mem.startsWith(u8, config.path, "file::memory:") or
+        std.mem.indexOf(u8, config.path, "mode=memory") != null;
 }
 
 pub fn connect(config: Config, diag: *Diagnostic) Error!Conn {
