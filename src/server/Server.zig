@@ -15,6 +15,12 @@ const Server = @This();
 ctx: handlers.Context,
 listener: Io.net.Server,
 group: Io.Group = .init,
+/// One permit per connection that may still open.
+slots: Io.Semaphore = .{ .permits = max_connections },
+
+/// Each connection has a thread and a file descriptor, and a process often gets only 1024 of
+/// those. Past this many, new ones wait in the kernel's queue for another to close.
+const max_connections = 256;
 
 pub const Config = struct {
     host: []const u8,
@@ -79,23 +85,34 @@ pub fn deinit(self: *Server) void {
 /// Accepts until the task is cancelled.
 pub fn run(self: *Server) Io.Cancelable!void {
     const io = self.ctx.io;
+    var failing = false;
     while (true) {
-        const stream = self.listener.accept(io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => {
-                log.warn("accept failed: {t}", .{err});
-                continue;
-            },
+        try self.slots.wait(io);
+        const stream = self.listener.accept(io) catch |err| {
+            self.slots.post(io);
+            if (err == error.Canceled) return error.Canceled;
+            // Running out of file descriptors lasts until something closes one, so trying again at
+            // once would only spin, and saying so each time would fill the log.
+            if (!failing) log.warn("accept failed, trying again until it works: {t}", .{err});
+            failing = true;
+            try io.sleep(.fromMilliseconds(accept_retry_ms), .awake);
+            continue;
         };
+        if (failing) log.warn("accepting connections again", .{});
+        failing = false;
         self.group.concurrent(io, serveConnection, .{ self, stream }) catch |err| {
             log.warn("dropping connection: {t}", .{err});
             stream.close(io);
+            self.slots.post(io);
         };
     }
 }
 
+const accept_retry_ms = 100;
+
 fn serveConnection(self: *Server, stream: Io.net.Stream) void {
     const io = self.ctx.io;
+    defer self.slots.post(io);
     defer stream.close(io);
     sendSmallWritesAtOnce(stream);
     var read_buf: [16 * 1024]u8 = undefined;
@@ -220,6 +237,84 @@ test "accepted connections send small writes without waiting for an ACK" {
 
 fn testListen(start: u16, next_ports: u16) ListenError!Server {
     return listen(std.testing.io, undefined, .{ .host = "127.0.0.1", .port = start, .next_ports = next_ports, .token = "t", .session = "s", .statement_timeout_ms = null, .name = "zetta", .version = "test" });
+}
+
+/// A client with one request sent.
+const Client = struct {
+    stream: Io.net.Stream,
+
+    fn open(srv: *const Server) !Client {
+        const io = std.testing.io;
+        const stream = try srv.listener.socket.address.connect(io, .{ .mode = .stream });
+        errdefer stream.close(io);
+        var writer = stream.writer(io, &.{});
+        try writer.interface.writeAll("GET /nope HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+        return .{ .stream = stream };
+    }
+
+    fn close(c: Client) void {
+        c.stream.close(std.testing.io);
+    }
+
+    /// Whether an answer arrives within `ms`.
+    fn answered(c: Client, ms: i32) !bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        return try std.posix.poll(&fds, ms) > 0;
+    }
+};
+
+test "a connection past the limit waits for another to close" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var srv = try testListen(0, 0);
+    defer srv.deinit();
+    srv.slots = .{ .permits = 1 };
+    var running = try io.concurrent(run, .{&srv});
+    defer running.cancel(io) catch {}; // Canceled is how it ends.
+
+    const first = try Client.open(&srv);
+    try std.testing.expect(try first.answered(5000));
+    const second = try Client.open(&srv);
+    defer second.close();
+    try std.testing.expect(!try second.answered(200));
+    first.close();
+    try std.testing.expect(try second.answered(5000));
+}
+
+test "running out of file descriptors neither spins nor stops the server" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = .warn;
+    var srv = try testListen(0, 0);
+    defer srv.deinit();
+    const client = try Client.open(&srv);
+    defer client.close();
+
+    // With the limit at the lowest free descriptor, there is none for the accepted connection.
+    const free = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{});
+    const lowest: u64 = @intCast(free.handle);
+    free.close(io);
+    const limit = try std.posix.getrlimit(.NOFILE);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = lowest, .max = limit.max });
+    var running = io.concurrent(run, .{&srv}) catch |err| {
+        try std.posix.setrlimit(.NOFILE, limit);
+        return err;
+    };
+    defer running.cancel(io) catch {}; // Canceled is how it ends.
+    const before = cpuMilliseconds();
+    const early = client.answered(500);
+    const spent = cpuMilliseconds() - before;
+    try std.posix.setrlimit(.NOFILE, limit);
+
+    try std.testing.expect(!try early);
+    try std.testing.expect(spent < 250);
+    try std.testing.expect(try client.answered(5000));
+}
+
+fn cpuMilliseconds() i64 {
+    const used = std.posix.getrusage(std.posix.rusage.SELF);
+    return @intCast((used.utime.sec + used.stime.sec) * 1000 + @divTrunc(used.utime.usec + used.stime.usec, 1000));
 }
 
 test "a taken port moves to the next free one when moving is allowed" {
