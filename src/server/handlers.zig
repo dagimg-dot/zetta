@@ -28,13 +28,16 @@ pub const Context = struct {
     token: []const u8,
     /// The session cookie's value, `auth.sessionFor(token)`.
     session: []const u8,
-    /// Limits wrong tokens. Null means no limit, for a host where nobody else can guess.
-    throttle: ?*auth.Throttle = null,
+    /// Limits wrong tokens. Null means no limit, for a host where nobody else can guess. It has no
+    /// default, so leaving the limit out is always a choice.
+    throttle: ?*auth.Throttle,
     /// Host names to answer to beyond IP addresses and localhost, separated by commas.
     allowed_hosts: []const u8 = "",
     /// Names the session cookie, since browsers share cookies across the ports of one host.
+    /// `Server.listen` fills in the port it got.
     port: u16 = 0,
-    statement_timeout_ms: ?u32 = null,
+    /// Applied to every browse and query. Null means no limit.
+    statement_timeout_ms: ?u32,
     name: []const u8,
     version: []const u8,
 };
@@ -513,7 +516,7 @@ const TestApp = struct {
         var diag: db.Diagnostic = .{};
         const target = try db.dsn.parse(app.arena_state.allocator(), ":memory:");
         const adapter = try db.open(testing.allocator, testing.io, target, .{}, &diag);
-        app.ctx = .{ .io = testing.io, .adapter = adapter, .token = "t", .session = "s", .name = "zetta", .version = "test" };
+        app.ctx = .{ .io = testing.io, .adapter = adapter, .token = "t", .session = "s", .throttle = null, .statement_timeout_ms = null, .name = "zetta", .version = "test" };
     }
 
     fn deinit(app: *TestApp) void {

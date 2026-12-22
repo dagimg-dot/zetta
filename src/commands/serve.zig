@@ -105,17 +105,21 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
     var throttle: server.auth.Throttle = .{};
 
     const wanted = args.port orelse default_port;
-    var srv = server.Server.listen(ctx.io, adapter, .{
+    var srv = server.Server.listen(.{
         .host = args.host,
         .port = wanted,
         .next_ports = if (args.port == null) next_ports else 0,
-        .token = token,
-        .session = &session,
-        .throttle = &throttle,
-        .allowed_hosts = args.allowed_hosts orelse "",
-        .statement_timeout_ms = if (args.statement_timeout == 0) null else args.statement_timeout,
-        .name = "zetta",
-        .version = ctx.version,
+        .ctx = .{
+            .io = ctx.io,
+            .adapter = adapter,
+            .token = token,
+            .session = &session,
+            .throttle = &throttle,
+            .allowed_hosts = args.allowed_hosts orelse "",
+            .statement_timeout_ms = if (args.statement_timeout == 0) null else args.statement_timeout,
+            .name = "zetta",
+            .version = ctx.version,
+        },
     }) catch |err| return switch (err) {
         error.InvalidAddress => ctx.usageError("'{s}' is not an IP address", .{args.host}),
         error.AddressInUse => if (args.port == null)

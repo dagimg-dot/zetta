@@ -55,6 +55,7 @@ export fn zetta_open(ptr: [*]const u8, len: usize) bool {
         .adapter = adapter,
         .token = token,
         .session = token,
+        .throttle = null,
         .statement_timeout_ms = statement_timeout_ms,
         .name = "zetta",
         .version = build_options.version,

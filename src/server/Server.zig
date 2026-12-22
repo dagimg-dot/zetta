@@ -3,8 +3,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const db = @import("db");
-const auth = @import("auth.zig");
 const handlers = @import("handlers.zig");
 const net = @import("net.zig");
 
@@ -28,23 +26,15 @@ pub const Config = struct {
     port: u16,
     /// How many ports above `port` to try when it is taken. 0 makes `port` the only choice.
     next_ports: u16 = 0,
-    token: []const u8,
-    /// As `handlers.Context.session` and `.throttle`.
-    session: []const u8,
-    throttle: ?*auth.Throttle = null,
-    /// As `handlers.Context.allowed_hosts`.
-    allowed_hosts: []const u8 = "",
-    /// Applied to every browse and query. Null means no limit.
-    statement_timeout_ms: ?u32,
-    name: []const u8,
-    version: []const u8,
+    ctx: handlers.Context,
 };
 
 pub const ListenError = error{InvalidAddress} || net.ListenError;
 
 /// Takes `config.port`, or with `next_ports` the first free port above it, the way Vite does:
 /// a port counts as taken when anything holds it on the wildcard addresses or on `host`.
-pub fn listen(io: Io, adapter: db.Adapter, config: Config) ListenError!Server {
+pub fn listen(config: Config) ListenError!Server {
+    const io = config.ctx.io;
     var candidate = config.port;
     const listener = while (true) : (candidate += 1) {
         const address = Io.net.IpAddress.parse(config.host, candidate) catch return error.InvalidAddress;
@@ -55,21 +45,9 @@ pub fn listen(io: Io, adapter: db.Adapter, config: Config) ListenError!Server {
             else => return err,
         };
     };
-    return .{
-        .ctx = .{
-            .io = io,
-            .adapter = adapter,
-            .token = config.token,
-            .session = config.session,
-            .throttle = config.throttle,
-            .allowed_hosts = config.allowed_hosts,
-            .port = listener.socket.address.getPort(),
-            .statement_timeout_ms = config.statement_timeout_ms,
-            .name = config.name,
-            .version = config.version,
-        },
-        .listener = listener,
-    };
+    var ctx = config.ctx;
+    ctx.port = listener.socket.address.getPort();
+    return .{ .ctx = ctx, .listener = listener };
 }
 
 /// The port listened on, which differs from the one asked for after a move or with port 0.
@@ -236,7 +214,17 @@ test "accepted connections send small writes without waiting for an ACK" {
 }
 
 fn testListen(start: u16, next_ports: u16) ListenError!Server {
-    return listen(std.testing.io, undefined, .{ .host = "127.0.0.1", .port = start, .next_ports = next_ports, .token = "t", .session = "s", .statement_timeout_ms = null, .name = "zetta", .version = "test" });
+    // Nothing below asks the database anything.
+    return listen(.{ .host = "127.0.0.1", .port = start, .next_ports = next_ports, .ctx = .{
+        .io = std.testing.io,
+        .adapter = undefined,
+        .token = "t",
+        .session = "s",
+        .throttle = null,
+        .statement_timeout_ms = null,
+        .name = "zetta",
+        .version = "test",
+    } });
 }
 
 /// A client with one request sent.
