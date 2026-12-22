@@ -74,6 +74,10 @@ pub fn healthy(_: *Conn) bool {
     return true;
 }
 
+pub fn alive(_: *Conn) bool {
+    return true;
+}
+
 /// `main` becomes `"main"`, with embedded quotes doubled.
 pub fn quoteIdent(arena: Allocator, ident: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;

@@ -1,6 +1,6 @@
 //! A fixed-size connection pool. `Conn` provides `Config`, `connect`,
-//! `close` and `healthy`. Connections open lazily and a broken one is
-//! replaced on the next acquire.
+//! `close`, `healthy` and `alive`. Connections open lazily, and one that broke
+//! in use or was closed by the server while idle is replaced on the next acquire.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,6 +58,10 @@ pub fn Pool(comptime Conn: type) type {
             self.busy[index] = true;
             self.mutex.unlock(self.io);
 
+            if (self.conns[index]) |*conn| if (!conn.alive()) {
+                conn.close();
+                self.conns[index] = null;
+            };
             if (self.conns[index] == null) {
                 self.conns[index] = Conn.connect(self.config, diag) catch |err| {
                     self.giveBack(index);
@@ -79,6 +83,7 @@ pub fn Pool(comptime Conn: type) type {
 const FakeConn = struct {
     const Config = struct { fail: bool };
     ok: bool = true,
+    dropped: bool = false,
     var opened: usize = 0;
     var closed: usize = 0;
 
@@ -95,6 +100,9 @@ const FakeConn = struct {
     }
     fn healthy(c: *FakeConn) bool {
         return c.ok;
+    }
+    fn alive(c: *FakeConn) bool {
+        return !c.dropped;
     }
 };
 
@@ -128,6 +136,24 @@ test "a broken connection is replaced on the next acquire" {
     try std.testing.expectEqual(1, FakeConn.closed);
     const b = try pool.acquire(&diag);
     b.release();
+    try std.testing.expectEqual(2, FakeConn.opened);
+}
+
+test "a connection the server dropped while idle is replaced before it is lent out" {
+    const gpa = std.testing.allocator;
+    FakeConn.opened = 0;
+    FakeConn.closed = 0;
+    var pool: Pool(FakeConn) = try .init(gpa, std.testing.io, .{ .fail = false }, 1);
+    defer pool.deinit(gpa);
+    var diag: Diagnostic = .{};
+
+    const a = try pool.acquire(&diag);
+    a.release();
+    pool.conns[0].?.dropped = true;
+    const b = try pool.acquire(&diag);
+    defer b.release();
+    try std.testing.expect(!b.conn.dropped);
+    try std.testing.expectEqual(1, FakeConn.closed);
     try std.testing.expectEqual(2, FakeConn.opened);
 }
 

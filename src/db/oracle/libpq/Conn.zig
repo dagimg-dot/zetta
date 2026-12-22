@@ -46,6 +46,10 @@ pub fn healthy(self: *Conn) bool {
     return c.PQstatus(self.raw) == c.CONNECTION_OK;
 }
 
+pub fn alive(self: *Conn) bool {
+    return self.healthy();
+}
+
 pub fn database(self: *Conn) []const u8 {
     return std.mem.span(c.PQdb(self.raw));
 }

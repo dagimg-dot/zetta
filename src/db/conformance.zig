@@ -203,6 +203,7 @@ const cases = [_]Case{
     .{ .name = "a builder naming an unknown column is the database's own query error", .check = builderUnknownColumn },
     .{ .name = "a transaction left open ends with its request, rolled back, whether its SQL ran or failed", .check = openTransaction },
     .{ .name = "what one request sets on its session is gone for the next", .check = sessionReset, .only = .postgres },
+    .{ .name = "a connection the server closed while it was idle is replaced, not handed out", .check = idleConnectionLost, .only = .postgres },
     .{ .name = "COPY FROM STDIN fails with the reason, as one statement or in a script, and the connection goes on", .check = copyFromStdin, .only = .postgres },
     .{ .name = "a bad statement is QueryFailed with the database's message", .check = badStatement },
 };
@@ -864,6 +865,16 @@ fn sessionReset(t: *Fixture) !void {
     try testing.expectEqual(3, (try t.adapter.browse(t.arena, .{ .table = items }, &t.diag)).rows.len);
     _ = try t.adapter.count(t.arena, .{ .table = items, .filter = "set_config('role', 'pg_monitor', false) is not null" }, &t.diag);
     try testing.expectEqual(3, try t.adapter.count(t.arena, .{ .table = items }, &t.diag));
+}
+
+fn idleConnectionLost(t: *Fixture) !void {
+    const pid = (try t.adapter.query(t.arena, "select pg_backend_pid()", .{}, &t.diag)).rows[0][0].?;
+    const other = try open(testing.allocator, testing.io, try dsn.parse(t.arena, t.dsn_text), .{ .pool_size = 1 }, &t.diag);
+    defer other.deinit();
+    // The second argument waits for the backend to be gone, so the next request cannot win a race with it.
+    try exec(other, try std.fmt.allocPrint(t.arena, "select pg_terminate_backend({s}, 5000)", .{pid}));
+    const again = (try t.adapter.query(t.arena, "select pg_backend_pid()", .{}, &t.diag)).rows[0][0].?;
+    try testing.expect(!std.mem.eql(u8, pid, again));
 }
 
 fn copyFromStdin(t: *Fixture) !void {

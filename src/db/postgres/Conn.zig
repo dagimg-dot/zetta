@@ -2,6 +2,7 @@
 //! startup, authentication and queries. Used by one thread at a time via the pool.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem = std.mem;
 const Io = std.Io;
 const Allocator = mem.Allocator;
@@ -531,6 +532,19 @@ pub fn close(self: *Conn) void {
 
 pub fn healthy(self: *Conn) bool {
     return !self.state.broken;
+}
+
+/// Whether an idle connection is still good to use. A server says nothing on one until it closes
+/// it, so anything to read means it is gone or about to be.
+pub fn alive(self: *Conn) bool {
+    // std.Io cannot ask this without waiting there, so a closed connection fails its next request.
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return true;
+    var fds = [_]std.posix.pollfd{.{ .fd = self.state.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch |err| {
+        log.debug("could not check an idle connection: {t}", .{err});
+        return false;
+    };
+    return ready == 0;
 }
 
 pub const Param = ?[]const u8;

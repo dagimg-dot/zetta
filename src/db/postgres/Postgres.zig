@@ -41,6 +41,10 @@ const PooledConn = struct {
     pub fn healthy(self: *PooledConn) bool {
         return self.conn.healthy();
     }
+
+    pub fn alive(self: *PooledConn) bool {
+        return self.conn.alive();
+    }
 };
 
 /// Connects once up front so a bad DSN fails at startup, not on first use.
