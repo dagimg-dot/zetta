@@ -94,10 +94,13 @@ pub fn candidates(comptime Root: type, words: []const []const u8, w: *Writer) Wr
     }
 
     if (before.len > 0) {
-        if (try valuesFor(Root, spec.options(Root), before[before.len - 1], current, w)) return;
+        const prev = before[before.len - 1];
+        if (try valuesFor(Root, spec.options(Root), prev, current, w)) return;
+        if (comptime spec.defaultCommandType(Root)) |Default| if (try valuesFor(Default, spec.options(Default), prev, current, w)) return;
     }
     if (current.len > 0 and current[0] == '-') {
         try flags(Root, spec.options(Root), current, w);
+        if (comptime spec.defaultCommandType(Root)) |Default| try flags(Default, spec.options(Default), current, w);
         try emitIf(w, current, "--help");
         try emitIf(w, current, "--version");
         return;

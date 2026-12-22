@@ -70,6 +70,11 @@ pub fn defaultCommand(comptime Root: type) ?[]const u8 {
     return if (@hasDecl(Root, "default_command")) Root.default_command else null;
 }
 
+/// The struct of the command that runs when none is named.
+pub fn defaultCommandType(comptime Root: type) ?type {
+    return if (defaultCommand(Root)) |name| @FieldType(Root.Command, name) else null;
+}
+
 pub fn globals(comptime Root: type) []const Option {
     comptime {
         var out: []const Option = &.{};

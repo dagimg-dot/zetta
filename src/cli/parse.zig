@@ -75,6 +75,10 @@ pub fn parse(comptime Root: type, argv: []const []const u8, env: anytype) Outcom
         if (isFlag(tok)) {
             if (mem.eql(u8, tok, "-h") or mem.eql(u8, tok, "--help")) return .{ .help = .{ .command = null, .long = tok.len > 2 } };
             if (mem.eql(u8, tok, "-V") or mem.eql(u8, tok, "--version")) return .version;
+            // `zetta --read-only app.db` is short for `zetta serve --read-only app.db`.
+            if (comptime spec.defaultCommand(Root)) |default| {
+                if (leavesRoot(Root, tok)) return parseCommand(Root, default, &root, &root_seen, argv[i..], env);
+            }
             switch (matchFlag(Root, &root, spec.options(Root), &root_seen, Root, &root, &.{}, &root_seen, argv, &i, &failure)) {
                 .matched => continue,
                 .failed => return fail(Out, failure, root_usage),
@@ -184,6 +188,36 @@ fn fail(comptime Out: type, failure: Failure, usage: []const u8) Out {
     var f = failure;
     f.usage = usage;
     return .{ .failure = f };
+}
+
+/// Whether `tok`, met before any command is named, holds a flag that only the default command has.
+fn leavesRoot(comptime Root: type, tok: []const u8) bool {
+    const own = comptime spec.options(Root);
+    const theirs = comptime spec.options(spec.defaultCommandType(Root).?);
+    if (mem.startsWith(u8, tok, "--")) return !hasLong(own, tok) and hasLong(theirs, tok);
+    for (tok[1..]) |ch| {
+        if (findShort(Root, own, ch)) |takes_value| {
+            if (takes_value) return false; // The rest of the token is its value.
+        } else return findShort(spec.defaultCommandType(Root).?, theirs, ch) != null;
+    }
+    return false;
+}
+
+fn hasLong(comptime opts: []const Option, tok: []const u8) bool {
+    const name = tok[2 .. mem.indexOfScalar(u8, tok, '=') orelse tok.len];
+    return inline for (opts) |o| {
+        if (o.positional) continue;
+        const long = comptime spec.longName(o);
+        if (mem.eql(u8, name, long)) break true;
+        if (o.negatable and mem.startsWith(u8, name, "no-") and mem.eql(u8, name[3..], long)) break true;
+    } else false;
+}
+
+/// Whether the option with this short takes a value, or null when there is none.
+fn findShort(comptime T: type, comptime opts: []const Option, ch: u8) ?bool {
+    return inline for (opts) |o| {
+        if (!o.positional and o.short == ch) break comptime spec.takesValue(T, o);
+    } else null;
 }
 
 const Match = enum { matched, not_found, failed };
@@ -496,7 +530,13 @@ fn unknownArgument(comptime Root: type, comptime Cmd: type, tok: []const u8) Fai
     var best_distance: usize = std.math.maxInt(usize);
     const candidates = comptime blk: {
         var list: []const []const u8 = &.{};
-        const own = if (Cmd == void) spec.options(Root) else spec.options(Cmd) ++ spec.globals(Root);
+        // Before a command is named, the default command's flags are accepted too.
+        const own = if (Cmd != void)
+            spec.options(Cmd) ++ spec.globals(Root)
+        else if (spec.defaultCommandType(Root)) |Default|
+            spec.options(Root) ++ spec.options(Default)
+        else
+            spec.options(Root);
         for (own) |o| {
             if (!o.positional and !o.hide) list = list ++ .{spec.longName(o)};
         }
@@ -639,6 +679,35 @@ test "the first env name in the list wins" {
 test "a bare positional runs the default command" {
     const out = parseTest(&.{"./app.db"}, .{});
     try testing.expectEqualStrings("./app.db", out.run.command.serve.dsn.?);
+}
+
+test "the default command's flags work before the database, without naming the command" {
+    try testing.expect(parseTest(&.{ "--read-only", "app.db" }, .{}).run.command.serve.read_only);
+    try testing.expectEqualStrings("app.db", parseTest(&.{ "--read-only", "app.db" }, .{}).run.command.serve.dsn.?);
+    try testing.expectEqual(9000, parseTest(&.{ "-p", "9000", "app.db" }, .{}).run.command.serve.port);
+    try testing.expectEqual(9000, parseTest(&.{ "--port=9000", "app.db" }, .{}).run.command.serve.port);
+    try testing.expectEqual(false, parseTest(&.{ "-q", "--no-open", "app.db" }, .{}).run.command.serve.open.?);
+    // A cluster may mix the root's shorts with the command's.
+    const mixed = parseTest(&.{ "-vvp", "9000", "app.db" }, .{}).run;
+    try testing.expectEqual(2, mixed.verbose);
+    try testing.expectEqual(9000, mixed.command.serve.port);
+    try testing.expectEqualStrings("serve", parseTest(&.{ "--read-only", "--help" }, .{}).help.command.?);
+    try testing.expectEqual(Failure.Kind.missing_required, parseTest(&.{"--read-only"}, .{}).failure.kind);
+}
+
+test "a flag no command would take is still refused at the root, with the closest name" {
+    for ([_][3][]const u8{
+        .{ "--versoin", "--version", "--versoin" },
+        .{ "--prot", "--port", "--prot" },
+        .{ "--quite", "--quiet", "--quite" },
+    }) |case| {
+        const f = parseTest(&.{ case[0], "app.db" }, .{}).failure;
+        try testing.expectEqual(Failure.Kind.unknown_argument, f.kind);
+        try testing.expectEqualStrings(case[1], f.suggestion.?);
+        try testing.expectEqualStrings(case[2], f.token);
+    }
+    // Only another command has it.
+    try testing.expectEqual(Failure.Kind.unknown_argument, parseTest(&.{ "-f", "csv", "app.db" }, .{}).failure.kind);
 }
 
 test "negatable switches accept --no-" {
