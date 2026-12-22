@@ -44,6 +44,18 @@ const default_socket_dirs = [_][]const u8{ "/run/postgresql", "/tmp" };
 pub const Platform = enum { posix, windows };
 const native: Platform = if (builtin.os.tag == .windows) .windows else .posix;
 
+/// Variables for the options `conninfo.refused` may turn down. PGSERVICE is not one: it only fills
+/// in what the connection string leaves out, and may be set for other tools.
+const protections = [_][2][]const u8{
+    .{ "PGREQUIREAUTH", "require_auth" },
+    .{ "PGREQUIREPEER", "requirepeer" },
+    .{ "PGSSLCRL", "sslcrl" },
+    .{ "PGSSLCRLDIR", "sslcrldir" },
+    .{ "PGGSSENCMODE", "gssencmode" },
+    .{ "PGSSLCERTMODE", "sslcertmode" },
+    .{ "PGSSLMINPROTOCOLVERSION", "ssl_min_protocol_version" },
+};
+
 fn envGet(env: Env, key: []const u8) ?[]const u8 {
     const map = env orelse return null;
     const v = map.get(key) orelse return null;
@@ -70,6 +82,13 @@ pub fn resolveOn(
     read_only: bool,
     diag: *Diagnostic,
 ) error{ InvalidSettings, OutOfMemory }!Settings {
+    for (protections) |pair| {
+        const value = envGet(env, pair[0]) orelse continue;
+        if (!conninfo.refused(pair[1], value)) continue;
+        diag.print("{s} is set: " ++ conninfo.refused_message, .{ pair[0], pair[1], value });
+        return error.InvalidSettings;
+    }
+
     const host_raw = cfg.host orelse envGet(env, "PGHOST");
     const hostaddr = cfg.hostaddr orelse envGet(env, "PGHOSTADDR");
     const port_text = cfg.port orelse envGet(env, "PGPORT") orelse "5432";
@@ -248,6 +267,21 @@ test "bad settings are reported, not guessed" {
     try testing.expectError(error.InvalidSettings, resolve(arena_state.allocator(), testing.io, .{ .port = "x" }, null, false, &diag));
     try testing.expectError(error.InvalidSettings, resolve(arena_state.allocator(), testing.io, .{ .sslmode = "maybe" }, null, false, &diag));
     try testing.expectEqualStrings("invalid sslmode value: \"maybe\"", diag.message());
+}
+
+test "a protection asked for in the environment is refused too" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostic = .{};
+    for (protections) |pair| {
+        var env: std.process.Environ.Map = .init(arena);
+        try env.put(pair[0], if (mem.endsWith(u8, pair[0], "VERSION")) "TLSv1.3" else "require");
+        try testing.expectError(error.InvalidSettings, resolve(arena, testing.io, .{}, &env, false, &diag));
+        try testing.expectStringStartsWith(diag.message(), pair[0]);
+        try env.put(pair[0], "");
+        _ = try resolve(arena, testing.io, .{}, &env, false, &diag);
+    }
 }
 
 test "on Windows the defaults are localhost, USERNAME and the password file under APPDATA" {

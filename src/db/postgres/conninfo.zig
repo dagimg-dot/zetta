@@ -61,16 +61,32 @@ const known = [_][]const u8{
 };
 
 /// libpq keywords that are accepted and ignored, so strings copied from other
-/// tools still work. Ones that change security behaviour are refused at connect.
+/// tools still work. What `refused` turns down is refused first.
 const ignored = [_][]const u8{
-    "client_encoding",     "fallback_application_name", "keepalives",               "keepalives_idle",
-    "keepalives_interval", "keepalives_count",          "tcp_user_timeout",         "target_session_attrs",
-    "load_balance_hosts",  "sslsni",                    "sslcompression",           "sslnegotiation",
-    "gssencmode",          "krbsrvname",                "gsslib",                   "gssdelegation",
-    "sslcert",             "sslkey",                    "sslpassword",              "sslcertmode",
-    "sslcrl",              "sslcrldir",                 "ssl_min_protocol_version", "ssl_max_protocol_version",
-    "requirepeer",         "require_auth",              "service",                  "replication",
+    "client_encoding",          "fallback_application_name", "keepalives",       "keepalives_idle",
+    "keepalives_interval",      "keepalives_count",          "tcp_user_timeout", "target_session_attrs",
+    "load_balance_hosts",       "sslsni",                    "sslcompression",   "sslnegotiation",
+    "gssencmode",               "krbsrvname",                "gsslib",           "gssdelegation",
+    "sslcert",                  "sslkey",                    "sslpassword",      "sslcertmode",
+    "ssl_min_protocol_version", "ssl_max_protocol_version",  "replication",      "requirepeer",
+    "require_auth",             "sslcrl",                    "sslcrldir",        "service",
 };
+
+/// Whether an option asks for something zetta cannot do, where connecting anyway would drop a
+/// protection the user asked for or, with `service`, reach the wrong server.
+pub fn refused(key: []const u8, value: []const u8) bool {
+    if (value.len == 0) return false;
+    for ([_][]const u8{ "require_auth", "requirepeer", "sslcrl", "sslcrldir", "service" }) |name| {
+        if (mem.eql(u8, key, name)) return true;
+    }
+    // These ask for protection only with one of their values.
+    for ([_][2][]const u8{ .{ "gssencmode", "require" }, .{ "sslcertmode", "require" }, .{ "ssl_min_protocol_version", "TLSv1.3" } }) |pair| {
+        if (mem.eql(u8, key, pair[0]) and std.ascii.eqlIgnoreCase(value, pair[1])) return true;
+    }
+    return false;
+}
+
+pub const refused_message = "zetta does not support {s}={s}, and connecting without it could be less safe than you asked for";
 
 pub const Error = error{ InvalidConnInfo, OutOfMemory };
 
@@ -99,7 +115,9 @@ pub const ErrorText = struct {
     }
 };
 
-fn setOption(cfg: *Config, key: []const u8, value: []const u8) bool {
+/// Returns false for a keyword libpq does not know either.
+fn setOption(cfg: *Config, key: []const u8, value: []const u8, err: *ErrorText) Error!bool {
+    if (refused(key, value)) return err.set(refused_message, .{ key, value });
     inline for (known) |name| {
         if (mem.eql(u8, key, name)) {
             @field(cfg, name) = value;
@@ -172,7 +190,7 @@ fn parseUri(arena: Allocator, uri: []const u8, prefix_len: usize, err: *ErrorTex
                 return err.set("extra key/value separator \"=\" in URI query parameter: \"{s}\"", .{param[0..eq]});
             const key = try decode(arena, param[0..eq], .public, err);
             const value = try decode(arena, param[eq + 1 ..], if (isSecret(key)) .secret else .public, err);
-            if (!setOption(&cfg, key, value)) return err.set("invalid URI query parameter: \"{s}\"", .{key});
+            if (!try setOption(&cfg, key, value, err)) return err.set("invalid URI query parameter: \"{s}\"", .{key});
         }
     }
     return cfg;
@@ -247,7 +265,7 @@ fn parseKeywords(arena: Allocator, text: []const u8, err: *ErrorText) Error!Conf
                 i += 1;
             }
         }
-        if (!setOption(&cfg, key, value.items)) return err.set("invalid connection option \"{s}\"", .{key});
+        if (!try setOption(&cfg, key, value.items, err)) return err.set("invalid connection option \"{s}\"", .{key});
     }
     return cfg;
 }
@@ -416,6 +434,33 @@ test "libpq options zetta does not use are accepted" {
     var err: ErrorText = .{};
     const cfg = try parse(arena_state.allocator(), "postgresql://h/db?sslmode=require&target_session_attrs=any&keepalives=1", &err);
     try testing.expectEqualStrings("require", cfg.sslmode.?);
+}
+
+test "an option that asks for protection zetta cannot give is refused, not ignored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "require_auth", "scram-sha-256" },
+        .{ "requirepeer", "postgres" },
+        .{ "sslcrl", "/etc/crl.pem" },
+        .{ "sslcrldir", "/etc/crl" },
+        .{ "service", "prod" },
+        .{ "gssencmode", "require" },
+        .{ "sslcertmode", "require" },
+        .{ "ssl_min_protocol_version", "TLSv1.3" },
+    }) |pair| {
+        const want = try std.fmt.allocPrint(arena, refused_message, .{ pair[0], pair[1] });
+        for ([_][]const u8{ "postgres://h/db?", "host=h " }) |start| {
+            const text = try mem.concat(arena, u8, &.{ start, pair[0], "=", pair[1] });
+            var err: ErrorText = .{};
+            try testing.expectError(error.InvalidConnInfo, parse(arena, text, &err));
+            try testing.expectEqualStrings(want, err.message());
+        }
+    }
+    // Their harmless values, and an empty one, ask for nothing.
+    var err: ErrorText = .{};
+    _ = try parse(arena, "postgres://h/db?gssencmode=prefer&ssl_min_protocol_version=TLSv1.2&sslcertmode=allow&require_auth=&sslcrl=", &err);
 }
 
 test "sslmode names" {
