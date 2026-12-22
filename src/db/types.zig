@@ -281,13 +281,14 @@ pub const ResultSet = struct {
     pub const empty: ResultSet = .{ .columns = &.{}, .rows = &.{}, .row_count = 0, .truncated = false, .command = "" };
 };
 
-/// How much of a result an adapter keeps. Every row past them is still read, but not stored.
+/// How much of a result an adapter keeps.
 pub const Limits = struct {
     max_rows: usize = std.math.maxInt(usize),
     /// Cell bytes stored across the request's results. The row that crosses it is kept, so
     /// at least one row always comes back.
     max_bytes: usize = std.math.maxInt(usize),
-    /// Reads every row to count them all. When false, reading may stop one row past `max_rows`.
+    /// Reads every row to count them all, storing none past the limits. When false, reading may
+    /// stop one row past `max_rows`, or at the row that crosses `max_bytes`.
     exact_count: bool = true,
 };
 

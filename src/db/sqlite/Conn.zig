@@ -242,6 +242,7 @@ fn collect(self: *Conn, arena: Allocator, stmt: *c.sqlite3_stmt, limits: types.L
         }
         if (bytes.* >= limits.max_bytes) {
             cut_by_bytes = true;
+            if (!limits.exact_count) break true;
             continue;
         }
 

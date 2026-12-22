@@ -174,6 +174,7 @@ const cases = [_]Case{
     .{ .name = "several statements still run, and a result that fits is counted exactly", .check = queryScript },
     .{ .name = "stored cells stop at max_bytes, keeping the row that crossed it, and the rest are still counted", .check = queryMaxBytes },
     .{ .name = "browse keeps to max_bytes too", .check = browseMaxBytes },
+    .{ .name = "without exact_count, a query stops once max_bytes is full instead of reading an endless rest", .check = queryStopsAtBytes },
     .{ .name = "a write reports the rows it changed", .check = writeCounts },
     .{ .name = "a write behind a comment or a WITH reports the rows it changed too", .check = writeCountsPastPrefix },
     .{ .name = "detail lists columns and the primary key", .check = detailColumns },
@@ -412,6 +413,18 @@ fn browseMaxBytes(t: *Fixture) !void {
     const res = try a.browse(arena, .{ .table = .{ .schema = t.schema, .table = "items" }, .max_bytes = 1 }, diag);
     try testing.expectEqual(1, res.rows.len);
     try testing.expect(res.truncated);
+    try testing.expectEqual(.bytes, res.truncated_by);
+}
+
+fn queryStopsAtBytes(t: *Fixture) !void {
+    const wide = switch (t.adapter.info().name) {
+        .postgres => "repeat('x', 1000)",
+        .sqlite => "hex(zeroblob(500))",
+    };
+    const endless = try std.fmt.allocPrint(t.arena, "with recursive r(i) as (select 1 union all select i + 1 from r) select {s} from r", .{wide});
+    const res = try t.adapter.query(t.arena, endless, .{ .max_bytes = 1500, .budget_ms = 5000 }, &t.diag);
+    try testing.expectEqual(2, res.rows.len);
+    try testing.expect(res.truncated and !res.row_count_exact);
     try testing.expectEqual(.bytes, res.truncated_by);
 }
 
