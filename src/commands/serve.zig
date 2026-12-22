@@ -4,6 +4,8 @@ const server = @import("server");
 const common = @import("common.zig");
 const Context = @import("Context.zig");
 
+const log = std.log.scoped(.serve);
+
 pub const Args = struct {
     dsn: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
@@ -143,7 +145,8 @@ pub fn run(ctx: *Context, args: Args) !cli.ExitCode {
     try ctx.stdout.print("{s}\n", .{url});
     try ctx.stdout.flush();
 
-    if (args.open orelse ctx.color_stdout) openBrowser(ctx, url);
+    var opening = if (args.open orelse ctx.color_stdout) launch(ctx.io, try browserCommand(ctx.arena, url)) else null;
+    defer if (opening) |*task| task.cancel(ctx.io);
 
     srv.run() catch |err| switch (err) {
         // Cancelled means the server was told to stop, which is how it ends.
@@ -175,23 +178,32 @@ fn isWildcard(host: []const u8) bool {
     return std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::");
 }
 
-fn openBrowser(ctx: *Context, url: []const u8) void {
-    const argv: []const []const u8 = switch (@import("builtin").os.tag) {
+fn browserCommand(arena: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, switch (@import("builtin").os.tag) {
         .macos => &.{ "open", url },
         .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
         else => &.{ "xdg-open", url },
+    });
+}
+
+/// Runs `argv` beside the server, which must already answer when the browser arrives: some openers
+/// return only once the browser does. The caller keeps `argv` until it ends or is canceled.
+fn launch(io: std.Io, argv: []const []const u8) ?std.Io.Future(void) {
+    return io.concurrent(runToEnd, .{ io, argv }) catch |err| {
+        log.info("could not run {s}: {t}", .{ argv[0], err });
+        return null;
     };
-    const opener = argv[0];
-    var child = std.process.spawn(ctx.io, .{
+}
+
+fn runToEnd(io: std.Io, argv: []const []const u8) void {
+    var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| {
-        std.log.scoped(.serve).info("could not run {s}: {t}", .{ opener, err });
-        return;
-    };
-    _ = child.wait(ctx.io) catch {};
+    }) catch |err| return log.info("could not run {s}: {t}", .{ argv[0], err });
+    // Canceled when the server ends first, which leaves the browser running.
+    _ = child.wait(io) catch |err| log.debug("stopped waiting for {s}: {t}", .{ argv[0], err });
 }
 
 /// The host to print in the startup URL. A wildcard bind is not an address anyone can open,
@@ -200,6 +212,16 @@ fn urlHost(arena: std.mem.Allocator, host: []const u8) ![]const u8 {
     if (isWildcard(host)) return "localhost";
     if (std.mem.indexOfScalar(u8, host, ':') != null) return std.fmt.allocPrint(arena, "[{s}]", .{host});
     return host;
+}
+
+test "a browser that is slow to open does not hold up the server" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const started = std.Io.Timestamp.now(io, .awake);
+    var task = launch(io, &.{ "sleep", "5" }).?;
+    try std.testing.expect(started.untilNow(io, .awake).toSeconds() < 2);
+    task.cancel(io);
+    try std.testing.expect(started.untilNow(io, .awake).toSeconds() < 4);
 }
 
 test "a token you chose never appears in the printed link, a random one does" {
