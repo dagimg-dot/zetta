@@ -5,6 +5,8 @@ import "./splitter.css";
 
 /** Arrow keys move this far; Shift moves four times as far. */
 const STEP = 16;
+/** A press that moves less than this is a click, which must not fix the panel at its size. */
+const DRAG_START = 3;
 
 /**
  * A drag handle on a panel's edge. `edge` says which edge it sits on, so dragging away from the
@@ -31,7 +33,12 @@ export function Splitter(props: {
 		setDragging(true);
 		document.body.classList.add("resizing");
 		document.body.classList.toggle("resizing-rows", vertical());
-		const move = (m: PointerEvent) => props.size.set(start + (along(m) - from) * grow());
+		let moved = false;
+		const move = (m: PointerEvent) => {
+			const by = along(m) - from;
+			moved ||= Math.abs(by) >= DRAG_START;
+			if (moved) props.size.set(start + by * grow());
+		};
 		const end = () => {
 			setDragging(false);
 			document.body.classList.remove("resizing", "resizing-rows");
