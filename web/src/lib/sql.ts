@@ -65,11 +65,6 @@ export function errorRange(sql: string, message: string): [number, number] | nul
 	return null;
 }
 
-/** True when a statement in `sql` creates, drops, alters or renames something. */
-export function changesSchema(sql: string, dialect: Adapter): boolean {
-	return statements(sql, dialect).some((s) => /^\s*(create|drop|alter)\b/i.test(s));
-}
-
 interface Segment {
 	/** Where it starts in `sql`, just after the previous semicolon. */
 	start: number;

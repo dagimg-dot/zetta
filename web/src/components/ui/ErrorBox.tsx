@@ -28,7 +28,7 @@ function split(message: string): { text: string; where: string | null } {
 
 const codeHint: Record<string, string> = {
 	read_only: "zetta was started with --read-only, so writes are refused.",
-	network: "The zetta process may have stopped. Restart it and reload this page.",
+	network: "The zetta process may have stopped. Restart it, then refresh or run again.",
 	connect_failed: "Check that the database is running and reachable from zetta.",
 };
 

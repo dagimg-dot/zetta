@@ -13,6 +13,7 @@ import type { Column, ResultColumn, ResultSet } from "../../lib/api";
 import { copyRich, copyText } from "../../lib/clipboard";
 import type { SortKey } from "../../lib/query";
 import { refName } from "../../lib/refs";
+import { findRow, sameRowsAt } from "../../lib/result";
 import { isBlob, isNumericType } from "../../lib/value";
 import { Button } from "../ui/Button";
 import { Icon } from "../ui/icons";
@@ -78,7 +79,7 @@ interface Cursor {
 
 export function Grid(props: {
 	result: ResultSet;
-	/** What produced `result`. A new result of the same shape from the same source is a refresh: cursor, scroll and selection stay. */
+	/** What produced `result`. A new result with the same columns from the same source is a refresh: cursor and scroll stay, a selection stays if its rows did not move, and the inspector follows its row. */
 	source?: string;
 	hidden: Hidden;
 	selection: Selection;
@@ -229,18 +230,43 @@ export function Grid(props: {
 	});
 
 	let seenSource = props.source;
+	let shown = props.result;
 
 	createEffect(
 		on(
 			() => props.result,
-			(next, prev) => {
+			(next) => {
+				const prev = shown;
+				shown = next;
 				const refreshed =
 					props.source !== undefined &&
 					props.source === seenSource &&
-					next.rows.length === prev?.rows.length &&
-					next.columns.length === prev?.columns.length;
+					next.columns.length === prev.columns.length &&
+					next.columns.every((c, i) => c.name === prev.columns[i]?.name);
 				seenSource = props.source;
-				if (refreshed) return;
+				if (refreshed) {
+					if (!sameRowsAt(prev, next, props.selection.rows())) {
+						props.selection.clear();
+						anchor = null;
+					}
+					const at = cursor();
+					if (at && inspecting()) {
+						const key = next.columns.flatMap((c, i) =>
+							props.columnInfo?.(c.name)?.primaryKey ? [i] : [],
+						);
+						const row = findRow(prev, next, at.row, key);
+						// In a microtask so a grid that grew is tall enough to scroll to the row.
+						if (row !== null) {
+							if (row !== at.row) queueMicrotask(() => place({ row, col: at.col }));
+							return;
+						}
+						setInspecting(false);
+						props.selection.tell("The open row changed or left this page");
+					}
+					const last = next.rows.length - 1;
+					if (at && at.row > last) setCursor(last < 0 ? null : { row: last, col: at.col });
+					return;
+				}
 				if (host) host.scrollTop = 0;
 				setScrollTop(0);
 				props.selection.clear();

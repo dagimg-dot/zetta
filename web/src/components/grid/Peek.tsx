@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { type BrowseParams, browse } from "../../lib/api";
 import { createRequest } from "../../lib/request";
+import { followRefresh } from "../../stores/refresh";
 import { ErrorBox } from "../ui/ErrorBox";
 import { Icon, Loader } from "../ui/icons";
 import { tip } from "../ui/Tip";
@@ -44,6 +45,7 @@ export function Peek(props: { target: PeekTarget; label: string }) {
 		}),
 	);
 	const row = createRequest((p: BrowseParams, signal) => browse(p, signal), key);
+	followRefresh(row);
 	/** Only an answer for the key on show counts; anything else is still on its way. */
 	const settled = () => same(key(), want()) && !row.loading();
 	const result = () => (settled() && same(row.dataKey(), want()) ? row.data() : undefined);

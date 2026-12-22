@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, on, onCleanup, onMount, Show } from "solid-js";
 import { Shortcuts } from "./components/layout/Shortcuts";
 import { Sidebar } from "./components/layout/Sidebar";
 import { Unauthorized } from "./components/layout/Unauthorized";
@@ -8,12 +8,13 @@ import { FunctionPane } from "./features/function/FunctionPane";
 import { SqlPane } from "./features/sql/SqlPane";
 import { starterSql } from "./features/sql/starter";
 import { TablePane } from "./features/table/TablePane";
-import { getCatalog, getMeta, onUnauthorized } from "./lib/api";
+import { type Catalog, getCatalog, getMeta, type Meta, onUnauthorized } from "./lib/api";
 import { loadBoot, sameDatabase, saveBoot } from "./lib/boot";
-import { createRequest } from "./lib/request";
+import { createRequest, createResponseCache } from "./lib/request";
 import { announce, announcement } from "./stores/announce";
 import { setCatalog } from "./stores/catalog";
 import { setDialect } from "./stores/dialect";
+import { followRefresh, refresh, refreshFailed, refreshing } from "./stores/refresh";
 import { cycleTheme } from "./stores/theme";
 import { setView, type Tab, view } from "./stores/view";
 import "./components/layout/shell.css";
@@ -38,10 +39,28 @@ export function App() {
 	let editor: HTMLTextAreaElement | undefined;
 	let shortcuts: HTMLDialogElement | undefined;
 
-	const meta = createRequest(getMeta);
-	const catalog = createRequest(getCatalog);
+	/** Remembering the last answer lets a refresh that changed nothing leave the sidebar alone. */
+	const meta = createRequest(getMeta, undefined, createResponseCache<Meta>(1));
+	const catalog = createRequest(getCatalog, undefined, createResponseCache<Catalog>(1));
 	meta.run(undefined);
 	catalog.run(undefined);
+	followRefresh(meta);
+	followRefresh(catalog);
+
+	/** Only a refresh someone asked for is announced; one after a write would talk over its result. */
+	let asked = false;
+	const askRefresh = () => {
+		if (refreshing()) return;
+		asked = true;
+		refresh();
+	};
+	createEffect(
+		on(refreshing, (busy) => {
+			if (busy || !asked) return;
+			asked = false;
+			if (!refreshFailed()) announce("Refreshed");
+		}),
+	);
 
 	/** Last visit's answers, drawn at once and replaced as the server's arrive. */
 	const boot = loadBoot();
@@ -114,6 +133,9 @@ export function App() {
 			case "?":
 				shortcuts?.showModal();
 				break;
+			case "r":
+				askRefresh();
+				break;
 			case "t":
 				announce(`Theme: ${cycleTheme()}`);
 				break;
@@ -178,7 +200,6 @@ export function App() {
 					catalog={shownCatalog()}
 					error={catalog.error()}
 					loading={catalog.loading()}
-					onRefresh={catalog.refetch}
 					onOpen={() => setNavOpen(false)}
 					searchRef={(el) => {
 						search = el;
@@ -200,6 +221,15 @@ export function App() {
 							{tab("sql", "SQL")}
 						</div>
 						<span class="spacer" />
+						<Button
+							class="tool"
+							icon="refresh"
+							iconSize={14}
+							label={view().tab === "sql" ? "Refresh the table list" : "Refresh"}
+							kbd="R"
+							busy={refreshing()}
+							onClick={askRefresh}
+						/>
 						<Button
 							class="tool"
 							icon="help"
@@ -231,7 +261,7 @@ export function App() {
 						database={meta.data()?.database}
 						readOnly={meta.data()?.readOnly ?? false}
 						starter={starterSql(shownCatalog(), shownMeta()?.adapter, view())}
-						onSchemaChange={catalog.refetch}
+						onWrite={refresh}
 						editorRef={(el) => {
 							editor = el;
 						}}

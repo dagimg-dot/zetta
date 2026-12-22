@@ -7,6 +7,7 @@ import { SkeletonLines } from "../../components/ui/Skeleton";
 import { SqlText } from "../../components/ui/SqlText";
 import { type FunctionDetail, getFunction } from "../../lib/api";
 import { createRequest, createResponseCache } from "../../lib/request";
+import { followRefresh } from "../../stores/refresh";
 import { openInSql } from "../../stores/sql-draft";
 import { view } from "../../stores/view";
 import "./function-pane.css";
@@ -41,6 +42,7 @@ export function FunctionPane() {
 		() => (view().tab === "data" ? target() : null),
 		seen,
 	);
+	followRefresh(detail, () => view().tab === "data");
 
 	/** Only the detail for the open function counts; a slower answer for the previous one is ignored. */
 	const current = () => {
@@ -96,6 +98,9 @@ export function FunctionPane() {
 								<p class="fn-comment">{current()?.comment}</p>
 							</Show>
 						</header>
+						<Show when={current() && detail.error()}>
+							{(err) => <ErrorBox error={err()} inline />}
+						</Show>
 						<Show
 							when={current()}
 							fallback={

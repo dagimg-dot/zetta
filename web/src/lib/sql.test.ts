@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Adapter } from "./api";
 import {
-	changesSchema,
 	closest,
 	destructive,
 	errorRange,
@@ -65,11 +64,10 @@ test("statements split on semicolons outside comments and quotes", () => {
 	expect(parts).toEqual(["select 1", "select ''"]);
 });
 
-test("only create, drop and alter change the table list", () => {
-	expect(changesSchema("create table t (x int)", "postgres")).toBe(true);
-	expect(changesSchema("select 1;\n  DROP VIEW v", "postgres")).toBe(true);
-	expect(changesSchema("insert into t values (1)", "postgres")).toBe(false);
-	expect(changesSchema("select 'create table'", "postgres")).toBe(false);
+test("creating or dropping a table is a write, naming one in a string is not", () => {
+	expect(isWrite("create table t (x int)", "postgres")).toBe(true);
+	expect(isWrite("select 1;\n  DROP VIEW v", "postgres")).toBe(true);
+	expect(isWrite("select 'create table'", "postgres")).toBe(false);
 });
 
 describe("statement at the caret", () => {

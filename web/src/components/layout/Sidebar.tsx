@@ -12,7 +12,6 @@ import type {
 import { splitViews, viewsStartOpen } from "../../lib/relations";
 import { sidebarWidth } from "../../stores/layout";
 import { openFunction, openTable, view } from "../../stores/view";
-import { Button } from "../ui/Button";
 import { ErrorBox } from "../ui/ErrorBox";
 import { Icon, Mark } from "../ui/icons";
 import { Kbd } from "../ui/Kbd";
@@ -51,7 +50,6 @@ export function Sidebar(props: {
 	catalog: Catalog | undefined;
 	error: ApiError | undefined;
 	loading: boolean;
-	onRefresh: () => void;
 	onOpen: () => void;
 	searchRef?: (el: HTMLInputElement) => void;
 }) {
@@ -239,14 +237,6 @@ export function Sidebar(props: {
 					<Mark size={18} />
 					<b>zetta</b>
 					<Show when={props.meta}>{(m) => <span class="version">{m().version}</span>}</Show>
-					<span class="spacer" />
-					<Button
-						icon="refresh"
-						iconSize={14}
-						label="Reload tables"
-						busy={props.loading}
-						onClick={() => props.onRefresh()}
-					/>
 				</div>
 				<Show
 					when={props.meta}

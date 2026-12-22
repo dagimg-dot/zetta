@@ -14,7 +14,6 @@ import { formatMs, plural, rowTotal } from "../../lib/format";
 import { isMac } from "../../lib/keys";
 import { createRequest } from "../../lib/request";
 import {
-	changesSchema,
 	type Destructive,
 	destructive,
 	errorRange,
@@ -82,8 +81,8 @@ export function SqlPane(props: {
 	readOnly: boolean;
 	/** A first query to offer while the editor is empty, on a table that exists. */
 	starter?: string | null;
-	/** A run created, dropped or altered something, so the table list may be out of date. */
-	onSchemaChange?: () => void;
+	/** A run may have changed data or schema, so the table list and the open table may be out of date. */
+	onWrite?: () => void;
 	editorRef?: (el: HTMLTextAreaElement) => void;
 }) {
 	let editor: HTMLTextAreaElement | undefined;
@@ -157,7 +156,10 @@ export function SqlPane(props: {
 		extended: boolean;
 	} | null>(null);
 
+	/** A write was sent since the last run ended. */
+	let wrote = false;
 	const send = (picked: Picked, extended: boolean) => {
+		wrote ||= !props.readOnly && isWrite(picked.text, dialect());
 		setRan({ ...picked, extended });
 		announce("Running");
 		query.run({ text: picked.text, exact: false, extended });
@@ -270,7 +272,14 @@ export function SqlPane(props: {
 		on(query.data, (r) => {
 			if (!r) return;
 			announce(info());
-			if (changesSchema(query.dataKey()?.text ?? "", dialect())) props.onSchemaChange?.();
+		}),
+	);
+	// However the run ended: one that failed or was stopped may have saved its first statements.
+	createEffect(
+		on(query.loading, (busy) => {
+			if (busy || !wrote) return;
+			wrote = false;
+			props.onWrite?.();
 		}),
 	);
 

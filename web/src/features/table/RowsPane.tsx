@@ -33,6 +33,7 @@ import { createRequest, createResponseCache } from "../../lib/request";
 import { sameResult, smallResult } from "../../lib/result";
 import { closest, unknownColumn } from "../../lib/sql";
 import { announce } from "../../stores/announce";
+import { followRefresh } from "../../stores/refresh";
 import { openRowsWhere, openTable, setView, view } from "../../stores/view";
 import type { ColumnChoice } from "./ColumnPicker";
 import { openDraft } from "./draft";
@@ -109,6 +110,7 @@ export function RowsPane(props: {
 		},
 		seenRows,
 	);
+	followRefresh(rows, () => props.active);
 
 	const result = () => {
 		const k = rows.dataKey();
@@ -291,6 +293,13 @@ export function RowsPane(props: {
 			return { schema: k.schema, table: k.table, q: k.q, filter: k.filter };
 		},
 		seenCounts,
+	);
+	// Counting a large table can take until its timeout, which should not hold the button. It waits
+	// for the rows, which say whether a count is needed and of what.
+	followRefresh(
+		counter,
+		() => props.active && !rows.loading() && !!result() && shortPage() === null,
+		true,
 	);
 
 	/** The best total we have: exact when counted, the planner's estimate while counting an unfiltered table. */

@@ -21,6 +21,7 @@ const groups: { title: string; keys: Shortcut[] }[] = [
 			{ keys: ["g"], what: "Focus the grid" },
 			{ keys: ["["], what: "Previous page" },
 			{ keys: ["]"], what: "Next page" },
+			{ keys: ["r"], what: "Refresh the table list and the open table" },
 			{ keys: ["t"], what: "Cycle the theme: system, light, dark" },
 			{ keys: ["?"], what: "This list" },
 		],

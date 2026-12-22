@@ -7,6 +7,7 @@ import { getTable, type TableDetail } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { relationshipCount } from "../../lib/refs";
 import { createRequest, createResponseCache } from "../../lib/request";
+import { followRefresh } from "../../stores/refresh";
 import { type Pane, setView, view } from "../../stores/view";
 import { DdlPane } from "./Ddl";
 import { IndexesPane } from "./Indexes";
@@ -67,6 +68,7 @@ export function TablePane(props: {
 		() => (props.active ? target() : null),
 		seenDetail,
 	);
+	followRefresh(detail, () => props.active);
 
 	/** Only the detail for the open table counts; a slower answer for the previous one is ignored. */
 	const current = () => {
@@ -231,7 +233,7 @@ export function TablePane(props: {
 						>
 							<Switch>
 								{/* A table that is gone fails the same way on every tab, Rows included. */}
-								<Match when={!current() && detail.error()?.code === "not_found" && detail.error()}>
+								<Match when={detail.error()?.code === "not_found" && detail.error()}>
 									{(err) => <ErrorBox error={err()} />}
 								</Match>
 								<Match when={view().pane === "rows"}>
@@ -245,6 +247,9 @@ export function TablePane(props: {
 									/>
 								</Match>
 								<Match when={view().pane !== "rows"}>
+									<Show when={current() && detail.error()}>
+										{(err) => <ErrorBox error={err()} inline />}
+									</Show>
 									<Show
 										when={current()}
 										fallback={
