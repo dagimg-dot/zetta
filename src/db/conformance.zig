@@ -152,8 +152,8 @@ fn run(f: Fixture) !void {
                 \\create type {s}.mood as enum ('sad', 'it''s "ok"', 'happy');
                 \\alter type {s}.mood add value 'meh' before 'happy';
                 \\create domain {s}.some_mood as {s}.mood;
-                \\create table {s}.moods (id integer primary key, mood {s}.mood, other {s}.some_mood, many {s}.mood[]);
-            , .{ f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema })),
+                \\create table {s}.moods (id integer primary key, mood {s}.mood, other {s}.some_mood, many {s}.mood[], few {s}.mood check (few in ('happy', 'sad')));
+            , .{ f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema })),
         }
         const cols = (try a.detail(arena, ref, &diag)).columns;
         try testing.expect(cols[0].allowed_values == null);
@@ -164,6 +164,8 @@ fn run(f: Fixture) !void {
                 try expectNames(labels, cols[1].allowed_values.?);
                 try expectNames(labels, cols[2].allowed_values.?);
                 try testing.expect(cols[3].allowed_values == null);
+                // A CHECK narrows the enum, which keeps its own order.
+                try expectNames(&.{ "sad", "happy" }, cols[4].allowed_values.?);
             },
         }
     }
@@ -181,6 +183,7 @@ fn run(f: Fixture) !void {
             \\  note text check (length(note) < 9),
             \\  either text check (either in ('x') or either like 'y%'),
             \\  "Od""d" text check ("Od""d" in ('p', 'q')),
+            \\  twice text check (twice in ('a', 'b')) check (twice in ('b', 'c')),
             \\  constraint flags check (flag is null or flag in (0, 1, -1))
             \\)
         , .{f.schema}));
@@ -193,6 +196,7 @@ fn run(f: Fixture) !void {
         try testing.expect(cols[5].allowed_values == null);
         try testing.expect(cols[6].allowed_values == null);
         try expectNames(&.{ "p", "q" }, cols[7].allowed_values.?);
+        try expectNames(&.{"b"}, cols[8].allowed_values.?);
     }
 
     // columns of a missing table is NotFound with a message

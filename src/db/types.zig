@@ -64,6 +64,19 @@ pub const Column = struct {
     allowed_values: ?[]const []const u8 = null,
 };
 
+/// The values two lists share, in the order of the first, for a column that must satisfy both.
+pub fn sharedValues(arena: std.mem.Allocator, first: ?[]const []const u8, second: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (first orelse return second) |v| {
+        for (second) |other| {
+            if (!std.mem.eql(u8, v, other)) continue;
+            try out.append(arena, v);
+            break;
+        }
+    }
+    return out.items;
+}
+
 pub const ConstraintKind = enum { primary_key, unique, check, foreign_key, exclusion };
 
 pub const Constraint = struct {

@@ -230,20 +230,28 @@ pub fn indexKey(sql: []const u8, n: usize) ?[]const u8 {
 }
 
 /// The values a CHECK in a CREATE TABLE statement allows for `column`, in order, when the whole
-/// CHECK is `column IN (constants)`, with or without a branch for NULL. Null when there is none.
-pub fn allowedValues(arena: Allocator, sql: []const u8, column: []const u8) Allocator.Error!?[]const []const u8 {
+/// CHECK is `column IN (constants)`, with or without a branch for NULL; several such CHECKs leave
+/// the values they share. Null when there is none. A column with no type converts nothing, so
+/// there `1` and `'1'` differ; numbers written as strings give no list, for the text to say which.
+pub fn allowedValues(arena: Allocator, sql: []const u8, column: []const u8, typed: bool) Allocator.Error!?[]const []const u8 {
     var l: Lexer = .{ .src = sql };
+    var found: ?[]const []const u8 = null;
     while (l.next()) |t| {
         if (t.kind != .word or !std.ascii.eqlIgnoreCase(sql[t.start..t.end], "CHECK")) continue;
         if (!l.punct('(')) continue;
         const start = l.pos;
-        const end = l.closeParen() orelse return null;
-        if (try listValues(arena, sql[start..end], column)) |values| return values;
+        const end = l.closeParen() orelse break;
+        const values = try listValues(arena, sql[start..end], column, typed) orelse continue;
+        found = try types.sharedValues(arena, found, values);
     }
-    return null;
+    return found;
 }
 
-fn listValues(arena: Allocator, body: []const u8, column: []const u8) Allocator.Error!?[]const []const u8 {
+fn isDigits(text: []const u8) bool {
+    return text.len > 0 and std.mem.indexOfNone(u8, text, "0123456789") == null;
+}
+
+fn listValues(arena: Allocator, body: []const u8, column: []const u8, typed: bool) Allocator.Error!?[]const []const u8 {
     // None of the forms read here changes its meaning without its parentheses.
     var l: Lexer = .{ .src = body, .skip_parens = true };
     if (l.nullBranch(column) and !l.keyword("OR")) return null;
@@ -254,8 +262,10 @@ fn listValues(arena: Allocator, body: []const u8, column: []const u8) Allocator.
         const t = l.next() orelse return null;
         const text = body[t.start..t.end];
         if (t.kind == .quoted and text[0] == '\'' and !minus) {
-            try out.append(arena, try std.mem.replaceOwned(u8, arena, text[1 .. text.len - 1], "''", "'"));
-        } else if (t.kind == .word and std.mem.indexOfNone(u8, text, "0123456789") == null) {
+            const inner = text[1 .. text.len - 1];
+            if (!typed and isDigits(std.mem.trimStart(u8, inner, "-"))) return null;
+            try out.append(arena, try std.mem.replaceOwned(u8, arena, inner, "''", "'"));
+        } else if (t.kind == .word and isDigits(text)) {
             try out.append(arena, if (minus) try std.mem.concat(arena, u8, &.{ "-", text }) else text);
         } else return null;
         if (!l.punct(',')) break;
@@ -303,7 +313,7 @@ test "expression keys come back as written" {
 fn expectAllowed(expected: ?[]const []const u8, sql: []const u8, column: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const actual = try allowedValues(arena_state.allocator(), sql, column);
+    const actual = try allowedValues(arena_state.allocator(), sql, column, true);
     const want = expected orelse return testing.expect(actual == null);
     try testing.expect(actual != null);
     try testing.expectEqual(want.len, actual.?.len);
@@ -339,4 +349,17 @@ test "a CHECK that is more than a list gives no values" {
         "create table t (a text default 'check (a in (''x''))')",
         "create table t (a text check (a in ('x'",
     }) |sql| try expectAllowed(null, sql, "a");
+}
+
+test "two CHECK lists on a column leave what they share" {
+    try expectAllowed(&.{ "b", "c" }, "create table t (a text check (a in ('a', 'b', 'c')) check (a in ('c', 'b', 'd')))", "a");
+}
+
+test "a column with no type keeps a list only when its numbers are not strings" {
+    const arena = testing.failing_allocator;
+    try testing.expect(try allowedValues(arena, "create table t (a check (a in ('0', '1')))", "a", false) == null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const values = try allowedValues(arena_state.allocator(), "create table t (a check (a in (0, 'x')))", "a", false);
+    try testing.expectEqual(2, values.?.len);
 }

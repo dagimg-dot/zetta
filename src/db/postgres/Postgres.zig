@@ -369,10 +369,11 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
             .columns = try nameList(arena, row[3], diag),
         };
         if (con.kind != .check or con.columns.len != 1) continue;
-        // A list on an enum column can only be narrower than the enum, so it wins.
-        const values = try check.allowedValues(arena, con.definition) orelse continue;
+        const values = try check.allowedValues(arena, con.definition, con.columns[0]) orelse continue;
         for (cols) |*col| {
-            if (std.mem.eql(u8, col.name, con.columns[0])) col.allowed_values = values;
+            if (!std.mem.eql(u8, col.name, con.columns[0])) continue;
+            // Every CHECK applies, on top of the enum's own labels.
+            col.allowed_values = try types.sharedValues(arena, col.allowed_values, values);
         }
     }
 

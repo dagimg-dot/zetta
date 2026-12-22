@@ -47,12 +47,21 @@ export function literal(text: string, dialect: Adapter, type = ""): string {
 }
 
 /**
- * What a column with a fixed list offers: the list, and the field's own value when that is not in
- * it, since a row can hold one from before the rule or one that differs only by case.
+ * The dropdown of a column with a fixed list. It also offers the value the row was opened with and
+ * the field's own when the list lacks them, since a row can hold one from before the rule or one
+ * that differs only by case. Postgres pads `character(n)` with spaces that mean nothing.
  */
-export function choices(allowed: readonly string[], field: Field): string[] {
-	const extra = field.mode === "value" && field.value !== "" && !allowed.includes(field.value);
-	return extra ? [...allowed, field.value] : [...allowed];
+export function fixedList(
+	type: string,
+	allowed: readonly string[],
+	field: Field,
+	original?: string | null,
+): { options: string[]; value: string | null } {
+	const plain = (v: string) => (/^character\(/.test(type) ? v.trimEnd() : v);
+	const current = field.mode === "value" ? plain(field.value) : null;
+	const extra = [original ? plain(original) : null, current].filter((v): v is string => !!v);
+	const options = [...new Set([...allowed.map(plain), ...extra])];
+	return { options, value: current !== null && options.includes(current) ? current : null };
 }
 
 /** A row's values by column name, as the grid holds them. */
@@ -112,6 +121,7 @@ export function updateSql(
 	columns: readonly {
 		name: string;
 		type?: string;
+		allowedValues?: readonly string[] | null;
 		field: Field;
 		original: string | null | undefined;
 	}[],
@@ -121,7 +131,7 @@ export function updateSql(
 ): string | null {
 	const sets = columns
 		.filter((c) => changed(c.field, c.original))
-		.map((c) => `${quoteIdent(c.name)} = ${valueSql(c.field, dialect, c.type)}`);
+		.map((c) => `${quoteIdent(c.name)} = ${valueSql(c, dialect)}`);
 	if (!sets.length || !key.length) return null;
 	const where = key
 		.map((k) =>
@@ -134,10 +144,17 @@ export function updateSql(
 	return `update ${quoteIdent(target.schema)}.${quoteIdent(target.table)}\nset ${sets.join(",\n    ")}\nwhere ${where}${tail}`;
 }
 
-function valueSql(field: Field, dialect: Adapter, type = ""): string {
-	if (field.mode === "null") return "null";
-	if (field.mode === "default") return "default";
-	return literal(field.value, dialect, type);
+function valueSql(
+	c: { type?: string; allowedValues?: readonly string[] | null; field: Field },
+	dialect: Adapter,
+): string {
+	const { mode, value } = c.field;
+	if (mode === "null") return "null";
+	if (mode === "default") return "default";
+	// SQLite converts nothing for a column with no type, and its list holds numbers only as numbers.
+	if (dialect === "sqlite" && c.type === "" && c.allowedValues?.includes(value))
+		if (/^-?\d+$/.test(value)) return value;
+	return literal(value, dialect, c.type);
 }
 
 /**
@@ -146,7 +163,12 @@ function valueSql(field: Field, dialect: Adapter, type = ""): string {
  */
 export function insertSql(
 	target: { schema: string; table: string },
-	columns: readonly { name: string; type?: string; field: Field }[],
+	columns: readonly {
+		name: string;
+		type?: string;
+		allowedValues?: readonly string[] | null;
+		field: Field;
+	}[],
 	dialect: Adapter,
 	returning = false,
 ): string {
@@ -155,6 +177,6 @@ export function insertSql(
 	const tail = returning ? "\nreturning *" : "";
 	if (!named.length) return `${into} default values${tail}`;
 	const names = named.map((c) => quoteIdent(c.name)).join(", ");
-	const values = named.map((c) => valueSql(c.field, dialect, c.type)).join(", ");
+	const values = named.map((c) => valueSql(c, dialect)).join(", ");
 	return `${into} (${names})\nvalues (${values})${tail}`;
 }

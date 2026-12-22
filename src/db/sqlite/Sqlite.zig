@@ -279,7 +279,7 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
     const col_res = try conn.runBound(arena, columns_sql, &.{ name, schema }, diag);
     const cols = try columnsFrom(arena, col_res);
     if (found.sql) |text| {
-        for (cols) |*col| col.allowed_values = try parse.allowedValues(arena, text, col.name);
+        for (cols) |*col| col.allowed_values = try parse.allowedValues(arena, text, col.name, col.type_name.len > 0);
     }
     const pk = try primaryKey(arena, col_res);
 

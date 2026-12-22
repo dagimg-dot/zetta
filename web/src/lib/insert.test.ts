@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	changed,
-	choices,
+	fixedList,
 	initialMode,
 	insertSql,
 	literal,
@@ -207,10 +207,38 @@ test("a blob goes back as a blob literal on SQLite and as bytea text on Postgres
 	).toBe(`insert into "public"."users" ("b")\nvalues (X'ab')`);
 });
 
-test("a fixed list also offers the value a row already holds", () => {
+test("a fixed list also offers the value a row holds, and the one it was opened with", () => {
 	const list = ["new", "done"];
-	expect(choices(list, { mode: "value", value: "done" })).toEqual(["new", "done"]);
-	expect(choices(list, { mode: "value", value: "Done" })).toEqual(["new", "done", "Done"]);
-	expect(choices(list, { mode: "value", value: "" })).toEqual(["new", "done"]);
-	expect(choices(list, { mode: "null", value: "old" })).toEqual(["new", "done"]);
+	const value = (v: string) => ({ mode: "value" as const, value: v });
+	expect(fixedList("text", list, value("done"))).toEqual({ options: list, value: "done" });
+	expect(fixedList("text", list, value("Done")).options).toEqual(["new", "done", "Done"]);
+	expect(fixedList("text", list, value("new"), "Old")).toEqual({
+		options: ["new", "done", "Old"],
+		value: "new",
+	});
+	expect(fixedList("text", list, value(""))).toEqual({ options: list, value: null });
+	expect(fixedList("text", list, { mode: "null", value: "old" })).toEqual({
+		options: list,
+		value: null,
+	});
+});
+
+test("a padded character column matches its list", () => {
+	const field = { mode: "value" as const, value: "a    " };
+	expect(fixedList("character(5)", ["a", "b"], field, "a    ")).toEqual({
+		options: ["a", "b"],
+		value: "a",
+	});
+	expect(fixedList("character varying(5)", ["a"], field).options).toEqual(["a", "a    "]);
+});
+
+test("a listed number goes into an untyped SQLite column as a number", () => {
+	const flag = { name: "f", type: "", allowedValues: ["0", "1"] };
+	const sql = (c: object, value: string, d: "sqlite" | "postgres" = "sqlite") =>
+		insertSql({ schema: "m", table: "t" }, [{ ...flag, ...c, field: { mode: "value", value } }], d);
+	expect(sql({}, "1")).toContain("values (1)");
+	expect(sql({}, "7")).toContain("values ('7')");
+	expect(sql({ type: "integer" }, "1")).toContain("values ('1')");
+	expect(sql({ allowedValues: null }, "1")).toContain("values ('1')");
+	expect(sql({}, "1", "postgres")).toContain("values ('1')");
 });

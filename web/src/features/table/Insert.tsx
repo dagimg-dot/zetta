@@ -20,9 +20,9 @@ import { ApiError, type ResultSet, runQuery, type TableDetail } from "../../lib/
 import { formatMs } from "../../lib/format";
 import {
 	changed,
-	choices,
 	type Field,
 	type FieldMode,
+	fixedList,
 	initialMode,
 	insertSql,
 	prefill,
@@ -140,6 +140,7 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 				props.detail.columns.map((c) => ({
 					name: c.name,
 					type: c.type,
+					allowedValues: c.allowedValues,
 					field: field(c.name),
 					original: e.original[c.name],
 				})),
@@ -149,7 +150,12 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 			);
 		return insertSql(
 			target,
-			props.detail.columns.map((c) => ({ name: c.name, type: c.type, field: field(c.name) })),
+			props.detail.columns.map((c) => ({
+				name: c.name,
+				type: c.type,
+				allowedValues: c.allowedValues,
+				field: field(c.name),
+			})),
 			dialect(),
 			props.detail.kind === "table",
 		);
@@ -317,25 +323,22 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 														}
 													>
 														<Match when={!c.generated && c.allowedValues}>
-															{(allowed) => (
-																<Choice
-																	id={id()}
-																	label={c.name}
-																	class="mono"
-																	options={choices(allowed(), f()).map((v) => ({
-																		value: v,
-																		label: v,
-																	}))}
-																	value={
-																		choices(allowed(), f()).includes(f().value) &&
-																		f().mode === "value"
-																			? f().value
-																			: null
-																	}
-																	placeholder={placeholder()}
-																	onChange={input}
-																/>
-															)}
+															{(allowed) => {
+																const list = createMemo(() =>
+																	fixedList(c.type, allowed(), f(), editing()?.original[c.name]),
+																);
+																return (
+																	<Choice
+																		id={id()}
+																		label={c.name}
+																		class="mono"
+																		options={list().options.map((v) => ({ value: v, label: v }))}
+																		value={list().value}
+																		placeholder={placeholder()}
+																		onChange={input}
+																	/>
+																);
+															}}
 														</Match>
 														<Match when={tall().has(c.name)}>
 															<textarea
