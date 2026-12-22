@@ -221,6 +221,8 @@ export type ConstraintKind = "primary_key" | "unique" | "check" | "foreign_key" 
 export type RefAction = "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT";
 
 export interface DetailColumn extends Column {
+	/** The only values it takes, from an enum type or a list in a CHECK; null when any may do. */
+	allowedValues: string[] | null;
 	comment: string | null;
 }
 

@@ -142,6 +142,59 @@ fn run(f: Fixture) !void {
         try testing.expect(d.columns[2].generated);
     }
 
+    // an enum column lists its labels in their own order, through a domain too, and no other column does
+    {
+        var buf: [512]u8 = undefined;
+        const ref: types.TableRef = .{ .schema = f.schema, .table = "moods" };
+        switch (a.info().name) {
+            .sqlite => try exec(a, try std.fmt.bufPrint(&buf, "create table {s}.moods (id integer primary key, mood text)", .{f.schema})),
+            .postgres => try exec(a, try std.fmt.bufPrint(&buf,
+                \\create type {s}.mood as enum ('sad', 'it''s "ok"', 'happy');
+                \\alter type {s}.mood add value 'meh' before 'happy';
+                \\create domain {s}.some_mood as {s}.mood;
+                \\create table {s}.moods (id integer primary key, mood {s}.mood, other {s}.some_mood, many {s}.mood[]);
+            , .{ f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema, f.schema })),
+        }
+        const cols = (try a.detail(arena, ref, &diag)).columns;
+        try testing.expect(cols[0].allowed_values == null);
+        switch (a.info().name) {
+            .sqlite => try testing.expect(cols[1].allowed_values == null),
+            .postgres => {
+                const labels: []const []const u8 = &.{ "sad", "it's \"ok\"", "meh", "happy" };
+                try expectNames(labels, cols[1].allowed_values.?);
+                try expectNames(labels, cols[2].allowed_values.?);
+                try testing.expect(cols[3].allowed_values == null);
+            },
+        }
+    }
+
+    // a column whose CHECK is a list of values reports them, and one with any other CHECK does not
+    {
+        var buf: [768]u8 = undefined;
+        try exec(a, try std.fmt.bufPrint(&buf,
+            \\create table {s}.tickets (
+            \\  id integer primary key,
+            \\  status text not null check (status in ('new', 'it''s open', 'done')),
+            \\  code varchar(8) check (code in ('a', 'b')),
+            \\  flag integer,
+            \\  only_one text check (only_one in ('x')),
+            \\  note text check (length(note) < 9),
+            \\  either text check (either in ('x') or either like 'y%'),
+            \\  "Od""d" text check ("Od""d" in ('p', 'q')),
+            \\  constraint flags check (flag is null or flag in (0, 1, -1))
+            \\)
+        , .{f.schema}));
+        const cols = (try a.detail(arena, .{ .schema = f.schema, .table = "tickets" }, &diag)).columns;
+        try testing.expect(cols[0].allowed_values == null);
+        try expectNames(&.{ "new", "it's open", "done" }, cols[1].allowed_values.?);
+        try expectNames(&.{ "a", "b" }, cols[2].allowed_values.?);
+        try expectNames(&.{ "0", "1", "-1" }, cols[3].allowed_values.?);
+        try expectNames(&.{"x"}, cols[4].allowed_values.?);
+        try testing.expect(cols[5].allowed_values == null);
+        try testing.expect(cols[6].allowed_values == null);
+        try expectNames(&.{ "p", "q" }, cols[7].allowed_values.?);
+    }
+
     // columns of a missing table is NotFound with a message
     {
         try testing.expectError(error.NotFound, a.columns(arena, .{ .schema = f.schema, .table = "nope" }, &diag));

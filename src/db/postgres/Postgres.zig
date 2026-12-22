@@ -11,6 +11,7 @@ const Conn = @import("Conn.zig");
 const conninfo = @import("conninfo.zig");
 const settings_mod = @import("settings.zig");
 const sql = @import("sql.zig");
+const check = @import("check.zig");
 const builder = @import("../builder.zig");
 const dialect = @import("dialect.zig").dialect;
 
@@ -311,10 +312,10 @@ fn columns(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diag
         diag.print("no table named {s}.{s}", .{ table.schema, table.table });
         return error.NotFound;
     }
-    return columnsFrom(arena, res);
+    return columnsFrom(arena, res, diag);
 }
 
-fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.Column {
+fn columnsFrom(arena: Allocator, res: types.ResultSet, diag: *Diagnostic) types.Error![]types.Column {
     const out = try arena.alloc(types.Column, res.rows.len);
     for (out, res.rows) |*col, row| {
         col.* = .{
@@ -325,6 +326,7 @@ fn columnsFrom(arena: Allocator, res: types.ResultSet) Allocator.Error![]types.C
             .default = row[4],
             .comment = row[5],
             .generated = computed(row[7], row[8]),
+            .allowed_values = if (row[9]) |labels| try nameList(arena, labels, diag) else null,
         };
     }
     return out;
@@ -355,7 +357,7 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
     const kind = tableKind(head[2].?);
 
     const col_res = try conn.run(arena, sql.columns, params, all, diag);
-    const cols = try columnsFrom(arena, col_res);
+    const cols = try columnsFrom(arena, col_res, diag);
 
     const con_res = try conn.run(arena, sql.detail_constraints, params, all, diag);
     const constraints = try arena.alloc(types.Constraint, con_res.rows.len);
@@ -366,6 +368,12 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
             .definition = row[2].?,
             .columns = try nameList(arena, row[3], diag),
         };
+        if (con.kind != .check or con.columns.len != 1) continue;
+        // A list on an enum column can only be narrower than the enum, so it wins.
+        const values = try check.allowedValues(arena, con.definition) orelse continue;
+        for (cols) |*col| {
+            if (std.mem.eql(u8, col.name, con.columns[0])) col.allowed_values = values;
+        }
     }
 
     const fk_res = try conn.run(arena, sql.detail_foreign_keys, params, all, diag);

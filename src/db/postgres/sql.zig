@@ -9,7 +9,8 @@ pub const catalog =
     \\order by n.nspname, c.relname
 ;
 
-/// The last four columns (comment, quoted name, identity, generated) feed the table detail.
+/// Quoted name, identity and generated also feed the DDL of the table detail. The last column is
+/// a JSON array of enum labels, seen through a domain over an enum, or null for any other type.
 pub const columns =
     \\select a.attname,
     \\       format_type(a.atttypid, a.atttypmod),
@@ -19,8 +20,11 @@ pub const columns =
     \\       col_description(c.oid, a.attnum),
     \\       quote_ident(a.attname),
     \\       a.attidentity::text,
-    \\       a.attgenerated::text
+    \\       a.attgenerated::text,
+    \\       (select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e
+    \\        where e.enumtypid = coalesce(nullif(t.typbasetype, 0), t.oid))::text
     \\from pg_attribute a
+    \\join pg_type t on t.oid = a.atttypid
     \\join pg_class c on c.oid = a.attrelid
     \\join pg_namespace n on n.oid = c.relnamespace
     \\left join pg_index i on i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)

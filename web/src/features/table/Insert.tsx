@@ -1,5 +1,16 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import {
+	createEffect,
+	createMemo,
+	createSignal,
+	For,
+	Match,
+	on,
+	onCleanup,
+	Show,
+	Switch,
+} from "solid-js";
 import { Button } from "../../components/ui/Button";
+import { Choice } from "../../components/ui/Choice";
 import { CopyButton } from "../../components/ui/CopyButton";
 import { ErrorBox } from "../../components/ui/ErrorBox";
 import { Icon } from "../../components/ui/icons";
@@ -9,6 +20,7 @@ import { ApiError, type ResultSet, runQuery, type TableDetail } from "../../lib/
 import { formatMs } from "../../lib/format";
 import {
 	changed,
+	choices,
 	type Field,
 	type FieldMode,
 	initialMode,
@@ -191,6 +203,7 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 		}
 	};
 
+	/** Listens in the capture phase, so that a focused dropdown does not also take the Enter and open. */
 	const onKey = (e: KeyboardEvent) => {
 		if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit(e);
 	};
@@ -208,7 +221,7 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 	};
 
 	return (
-		<form class="sheet insert" onSubmit={submit} onKeyDown={onKey}>
+		<form class="sheet insert" onSubmit={submit} on:keydown={{ handleEvent: onKey, capture: true }}>
 			<Show when={props.readOnly}>
 				<p class="info-hint">
 					<Icon name="lock" />
@@ -249,7 +262,9 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 												? "NULL"
 												: f().mode === "default"
 													? (c.default ?? "default")
-													: "";
+													: c.allowedValues
+														? "Choose a value"
+														: "";
 										const input = (value: string) => patch(c.name, { mode: "value", value });
 										return (
 											<tr classList={{ changed: isChanged(c.name) }}>
@@ -286,8 +301,7 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 													</Show>
 												</td>
 												<td class="wide">
-													<Show
-														when={tall().has(c.name)}
+													<Switch
 														fallback={
 															<input
 																type="text"
@@ -302,18 +316,41 @@ export function InsertPane(props: { detail: TableDetail; readOnly: boolean }) {
 															/>
 														}
 													>
-														<textarea
-															id={id()}
-															class="mono"
-															spellcheck={false}
-															autocomplete="off"
-															readOnly={c.generated}
-															rows={Math.min(8, f().value.split("\n").length)}
-															value={f().mode === "value" ? f().value : ""}
-															placeholder={placeholder()}
-															onInput={(e) => input(e.currentTarget.value)}
-														/>
-													</Show>
+														<Match when={!c.generated && c.allowedValues}>
+															{(allowed) => (
+																<Choice
+																	id={id()}
+																	label={c.name}
+																	class="mono"
+																	options={choices(allowed(), f()).map((v) => ({
+																		value: v,
+																		label: v,
+																	}))}
+																	value={
+																		choices(allowed(), f()).includes(f().value) &&
+																		f().mode === "value"
+																			? f().value
+																			: null
+																	}
+																	placeholder={placeholder()}
+																	onChange={input}
+																/>
+															)}
+														</Match>
+														<Match when={tall().has(c.name)}>
+															<textarea
+																id={id()}
+																class="mono"
+																spellcheck={false}
+																autocomplete="off"
+																readOnly={c.generated}
+																rows={Math.min(8, f().value.split("\n").length)}
+																value={f().mode === "value" ? f().value : ""}
+																placeholder={placeholder()}
+																onInput={(e) => input(e.currentTarget.value)}
+															/>
+														</Match>
+													</Switch>
 												</td>
 											</tr>
 										);

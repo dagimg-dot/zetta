@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	changed,
+	choices,
 	initialMode,
 	insertSql,
 	literal,
@@ -204,4 +205,12 @@ test("a blob goes back as a blob literal on SQLite and as bytea text on Postgres
 	expect(
 		insertSql(t, [{ name: "b", type: "blob", field: { mode: "value", value: "\\xab" } }], "sqlite"),
 	).toBe(`insert into "public"."users" ("b")\nvalues (X'ab')`);
+});
+
+test("a fixed list also offers the value a row already holds", () => {
+	const list = ["new", "done"];
+	expect(choices(list, { mode: "value", value: "done" })).toEqual(["new", "done"]);
+	expect(choices(list, { mode: "value", value: "Done" })).toEqual(["new", "done", "Done"]);
+	expect(choices(list, { mode: "value", value: "" })).toEqual(["new", "done"]);
+	expect(choices(list, { mode: "null", value: "old" })).toEqual(["new", "done"]);
 });

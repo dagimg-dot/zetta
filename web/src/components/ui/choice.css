@@ -26,6 +26,16 @@
 	outline-offset: -1px;
 }
 
+.choice-value {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.choice-trigger[data-placeholder-shown] .choice-value {
+	color: var(--text-secondary);
+}
+
 .choice-indicator {
 	display: inline-flex;
 	color: var(--text-secondary);

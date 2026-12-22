@@ -1,7 +1,8 @@
 //! Reads the few facts SQLite keeps only inside its stored CREATE statements:
-//! trigger timing and event, partial-index predicates and expression keys.
+//! trigger timing and event, partial-index predicates, expression keys and the lists in CHECKs.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 
 const Token = struct {
@@ -15,6 +16,8 @@ const Token = struct {
 const Lexer = struct {
     src: []const u8,
     pos: usize = 0,
+    /// Reads parentheses as space.
+    skip_parens: bool = false,
 
     fn next(l: *Lexer) ?Token {
         l.skipSpace();
@@ -54,7 +57,7 @@ const Lexer = struct {
     fn skipSpace(l: *Lexer) void {
         while (l.pos < l.src.len) {
             const rest = l.src[l.pos..];
-            if (std.ascii.isWhitespace(rest[0])) {
+            if (std.ascii.isWhitespace(rest[0]) or (l.skip_parens and (rest[0] == '(' or rest[0] == ')'))) {
                 l.pos += 1;
             } else if (std.mem.startsWith(u8, rest, "--")) {
                 l.pos = if (std.mem.indexOfScalarPos(u8, l.src, l.pos, '\n')) |e| e + 1 else l.src.len;
@@ -83,6 +86,43 @@ const Lexer = struct {
         return false;
     }
 
+    /// Consumes the next token when it is the identifier `ident`, quoted or not, ignoring case.
+    fn name(l: *Lexer, ident: []const u8) bool {
+        const saved = l.pos;
+        if (l.next()) |t| {
+            const text = l.src[t.start..t.end];
+            if (t.kind == .word and std.ascii.eqlIgnoreCase(text, ident)) return true;
+            if (t.kind == .quoted and text[0] != '\'' and text.len >= 2 and sameQuoted(text, ident)) return true;
+        }
+        l.pos = saved;
+        return false;
+    }
+
+    /// `column IS NULL`, which allows nothing a CHECK does not already.
+    fn nullBranch(l: *Lexer, column: []const u8) bool {
+        const saved = l.pos;
+        if (l.name(column) and l.keyword("IS") and l.keyword("NULL")) return true;
+        l.pos = saved;
+        return false;
+    }
+
+    /// Moves past the `)` that closes a parenthesis already opened, and returns where it is.
+    fn closeParen(l: *Lexer) ?usize {
+        var depth: usize = 1;
+        while (l.next()) |t| {
+            if (t.kind != .punct) continue;
+            switch (l.src[t.start]) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) return t.start;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
     /// Moves past the first `(` and returns where the text inside it starts.
     fn openParen(l: *Lexer) ?usize {
         while (l.next()) |t| {
@@ -91,6 +131,17 @@ const Lexer = struct {
         return null;
     }
 };
+
+/// Whether a quoted identifier names `ident`, reading each doubled quote inside it as one.
+fn sameQuoted(quoted: []const u8, ident: []const u8) bool {
+    const inner = quoted[1 .. quoted.len - 1];
+    var i: usize = 0;
+    for (ident) |ch| {
+        if (i >= inner.len or std.ascii.toLower(inner[i]) != std.ascii.toLower(ch)) return false;
+        i += if (quoted[0] != '[' and inner[i] == quoted[0]) 2 else 1;
+    }
+    return i == inner.len;
+}
 
 fn isWordChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$' or ch >= 0x80;
@@ -178,6 +229,41 @@ pub fn indexKey(sql: []const u8, n: usize) ?[]const u8 {
     return null;
 }
 
+/// The values a CHECK in a CREATE TABLE statement allows for `column`, in order, when the whole
+/// CHECK is `column IN (constants)`, with or without a branch for NULL. Null when there is none.
+pub fn allowedValues(arena: Allocator, sql: []const u8, column: []const u8) Allocator.Error!?[]const []const u8 {
+    var l: Lexer = .{ .src = sql };
+    while (l.next()) |t| {
+        if (t.kind != .word or !std.ascii.eqlIgnoreCase(sql[t.start..t.end], "CHECK")) continue;
+        if (!l.punct('(')) continue;
+        const start = l.pos;
+        const end = l.closeParen() orelse return null;
+        if (try listValues(arena, sql[start..end], column)) |values| return values;
+    }
+    return null;
+}
+
+fn listValues(arena: Allocator, body: []const u8, column: []const u8) Allocator.Error!?[]const []const u8 {
+    // None of the forms read here changes its meaning without its parentheses.
+    var l: Lexer = .{ .src = body, .skip_parens = true };
+    if (l.nullBranch(column) and !l.keyword("OR")) return null;
+    if (!l.name(column) or !l.keyword("IN")) return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const minus = l.punct('-');
+        const t = l.next() orelse return null;
+        const text = body[t.start..t.end];
+        if (t.kind == .quoted and text[0] == '\'' and !minus) {
+            try out.append(arena, try std.mem.replaceOwned(u8, arena, text[1 .. text.len - 1], "''", "'"));
+        } else if (t.kind == .word and std.mem.indexOfNone(u8, text, "0123456789") == null) {
+            try out.append(arena, if (minus) try std.mem.concat(arena, u8, &.{ "-", text }) else text);
+        } else return null;
+        if (!l.punct(',')) break;
+    }
+    if (l.keyword("OR") and !l.nullBranch(column)) return null;
+    return if (l.next() == null) out.items else null;
+}
+
 const testing = std.testing;
 
 test "trigger timing and event are read case-insensitively" {
@@ -212,4 +298,45 @@ test "expression keys come back as written" {
     try testing.expectEqualStrings("lower(b, 'x,y') DESC", indexKey(sql, 1).?);
     try testing.expectEqualStrings("c", indexKey(sql, 2).?);
     try testing.expect(indexKey(sql, 3) == null);
+}
+
+fn expectAllowed(expected: ?[]const []const u8, sql: []const u8, column: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const actual = try allowedValues(arena_state.allocator(), sql, column);
+    const want = expected orelse return testing.expect(actual == null);
+    try testing.expect(actual != null);
+    try testing.expectEqual(want.len, actual.?.len);
+    for (want, actual.?) |w, a| try testing.expectEqualStrings(w, a);
+}
+
+test "a CHECK list gives its column the values it allows" {
+    const sql =
+        \\create table t (
+        \\  status text not null check (status in ('new', 'it''s (open), now', 'done')), -- check (qty in (9))
+        \\  qty integer check (qty >= 0),
+        \\  "od""d" int,
+        \\  [flag] int CHECK ((Flag IS NULL) OR (flag IN (0, 1, -1))),
+        \\  constraint c check ("od""d" in (1) or "od""d" is null)
+        \\)
+    ;
+    try expectAllowed(&.{ "new", "it's (open), now", "done" }, sql, "status");
+    try expectAllowed(null, sql, "qty");
+    try expectAllowed(&.{ "0", "1", "-1" }, sql, "flag");
+    try expectAllowed(&.{"1"}, sql, "od\"d");
+}
+
+test "a CHECK that is more than a list gives no values" {
+    for ([_][]const u8{
+        "create table t (a text check (a not in ('x', 'y')))",
+        "create table t (a text check (a in ('x') or a like 'y%'))",
+        "create table t (a text check (a in ('x') or a is not null))",
+        "create table t (a text check (lower(a) in ('x', 'y')))",
+        "create table t (a text check (a in ('x', null)))",
+        "create table t (a text check (a in (select b from u)))",
+        "create table t (a real check (a in (1.5, 2)))",
+        "create table t (a blob check (a in (x'00')))",
+        "create table t (a text default 'check (a in (''x''))')",
+        "create table t (a text check (a in ('x'",
+    }) |sql| try expectAllowed(null, sql, "a");
 }

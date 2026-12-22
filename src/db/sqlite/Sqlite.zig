@@ -278,6 +278,9 @@ fn detail(ptr: *anyopaque, arena: Allocator, table: types.TableRef, diag: *Diagn
 
     const col_res = try conn.runBound(arena, columns_sql, &.{ name, schema }, diag);
     const cols = try columnsFrom(arena, col_res);
+    if (found.sql) |text| {
+        for (cols) |*col| col.allowed_values = try parse.allowedValues(arena, text, col.name);
+    }
     const pk = try primaryKey(arena, col_res);
 
     const indexes = try readIndexes(conn, arena, name, schema, q, diag);

@@ -59,6 +59,9 @@ pub const Column = struct {
     /// The database always computes it, as a generated column or an identity that is always
     /// filled in, so a row can only take DEFAULT for it.
     generated: bool = false,
+    /// The only values it takes, in their own order: an enum type's labels, or a list in a CHECK
+    /// constraint. Null when any value of the type may do. Only the table detail reads CHECKs.
+    allowed_values: ?[]const []const u8 = null,
 };
 
 pub const ConstraintKind = enum { primary_key, unique, check, foreign_key, exclusion };

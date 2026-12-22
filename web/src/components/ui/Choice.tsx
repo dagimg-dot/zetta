@@ -14,7 +14,11 @@ export interface ChoiceOption<T extends string> {
 /** A short fixed list, such as a filter condition, drawn like the column picker beside it. */
 export function Choice<T extends string>(props: {
 	options: ChoiceOption<T>[];
-	value: T;
+	/** Null while nothing is chosen, which shows the placeholder. */
+	value: T | null;
+	placeholder?: string;
+	/** The trigger's id, for a label elsewhere to point at. */
+	id?: string;
 	onChange: (value: T) => void;
 	label: string;
 	class?: string;
@@ -25,7 +29,8 @@ export function Choice<T extends string>(props: {
 		<Select.Root
 			class={`choice ${props.class ?? ""}`}
 			collection={collection()}
-			value={[props.value]}
+			ids={props.id ? { trigger: props.id } : undefined}
+			value={props.value === null ? [] : [props.value]}
 			positioning={{ placement: "bottom-start", gutter: 4 }}
 			onValueChange={(d) => {
 				const v = d.value[0];
@@ -35,7 +40,7 @@ export function Choice<T extends string>(props: {
 		>
 			<Select.Control>
 				<Select.Trigger class="choice-trigger" aria-label={props.label}>
-					<Select.ValueText />
+					<Select.ValueText class="choice-value" placeholder={props.placeholder} />
 					<Select.Indicator class="choice-indicator">
 						<Icon name="chevron" class="down" />
 					</Select.Indicator>

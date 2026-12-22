@@ -46,6 +46,15 @@ export function literal(text: string, dialect: Adapter, type = ""): string {
 	return quoteLiteral(text, dialect);
 }
 
+/**
+ * What a column with a fixed list offers: the list, and the field's own value when that is not in
+ * it, since a row can hold one from before the rule or one that differs only by case.
+ */
+export function choices(allowed: readonly string[], field: Field): string[] {
+	const extra = field.mode === "value" && field.value !== "" && !allowed.includes(field.value);
+	return extra ? [...allowed, field.value] : [...allowed];
+}
+
 /** A row's values by column name, as the grid holds them. */
 export type RowValues = Readonly<Record<string, string | null>>;
 

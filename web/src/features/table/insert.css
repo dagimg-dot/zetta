@@ -22,6 +22,14 @@
 	margin: 0;
 }
 
+/* A list of allowed values takes the place and size of the text input. */
+.insert-table .choice-trigger {
+	width: 100%;
+	height: var(--control-height);
+	padding: 0 9px;
+	font-size: var(--text-sm);
+}
+
 .insert-sql {
 	flex: none;
 }
