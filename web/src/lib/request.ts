@@ -111,8 +111,9 @@ export function createRequest<K, T>(
 			(value) => {
 				if (id !== seq) return;
 				inFlight = undefined;
-				if (cache) remember(cache, json, value);
 				const unchanged = known !== undefined && cache?.same(known, value);
+				// The one on screen is kept when nothing changed, so the next answer compares equal to it.
+				if (cache) remember(cache, json, unchanged ? known : value);
 				batch(() => {
 					if (!unchanged) setData(() => value);
 					setDataKey(() => key);

@@ -53,8 +53,12 @@ test("an unchanged answer leaves the shown value in place", async () => {
 	request.run("a");
 	await answer({ v: 1 });
 	const shown = request.data();
+	for (let i = 0; i < 2; i++) {
+		request.refetch();
+		await answer({ v: 1 });
+		expect(request.data()).toBe(shown);
+	}
 	request.refetch();
-	await answer({ v: 1 });
 	expect(request.data()).toBe(shown);
 });
 
