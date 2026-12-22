@@ -359,7 +359,7 @@ export function Sidebar(props: {
 				<span class="label">Theme</span>
 				<ThemeSwitch />
 			</footer>
-			<Splitter width={sidebarWidth} edge="right" label="Resize the sidebar" />
+			<Splitter size={sidebarWidth} edge="right" label="Resize the sidebar" />
 		</aside>
 	);
 }

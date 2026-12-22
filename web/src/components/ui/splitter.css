@@ -19,6 +19,16 @@
 	left: -5px;
 }
 
+.splitter.bottom {
+	top: auto;
+	bottom: -5px;
+	left: 0;
+	right: 0;
+	width: auto;
+	height: 9px;
+	cursor: row-resize;
+}
+
 /* The visible line is thin and sits on the panel border; the grab area around it is wider. */
 .splitter::after {
 	content: "";
@@ -31,6 +41,15 @@
 	transition:
 		background-color var(--duration) var(--ease-out),
 		box-shadow var(--duration) var(--ease-out);
+}
+
+.splitter.bottom::after {
+	top: 4px;
+	bottom: auto;
+	right: 0;
+	left: 0;
+	width: auto;
+	height: 1px;
 }
 
 .splitter:hover::after,
@@ -52,8 +71,15 @@ body.resizing * {
 	user-select: none;
 }
 
+body.resizing-rows,
+body.resizing-rows * {
+	/* biome-ignore lint/complexity/noImportantStyles: as above, for a handle that moves up and down. */
+	cursor: row-resize !important;
+}
+
+/* The side panels become overlays here; a panel stacked above another still resizes. */
 @media (max-width: 900px) {
-	.splitter {
+	.splitter:not(.bottom) {
 		display: none;
 	}
 }

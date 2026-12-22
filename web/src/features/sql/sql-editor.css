@@ -43,9 +43,8 @@
 	position: relative;
 	display: block;
 	width: 100%;
-	min-height: 120px;
-	height: 180px;
-	resize: vertical;
+	height: var(--editor-height);
+	resize: none;
 	background: transparent;
 	color: transparent;
 	caret-color: var(--text);

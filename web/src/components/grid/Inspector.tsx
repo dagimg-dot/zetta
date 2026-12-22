@@ -229,7 +229,7 @@ export function Inspector(props: {
 				<Kbd keys="Esc" />
 				<span>close</span>
 			</footer>
-			<Splitter width={inspectorWidth} edge="left" label="Resize the inspector" />
+			<Splitter size={inspectorWidth} edge="left" label="Resize the inspector" />
 		</section>
 	);
 }

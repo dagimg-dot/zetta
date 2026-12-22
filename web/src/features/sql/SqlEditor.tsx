@@ -8,14 +8,17 @@ import {
 	type JSX,
 	on,
 	onCleanup,
+	onMount,
 	Show,
 	splitProps,
 } from "solid-js";
+import { Splitter } from "../../components/ui/Splitter";
 import { SqlLine } from "../../components/ui/SqlText";
 import { complete, enterAccepts, type Ranked, rank, stepsOverParen } from "../../lib/sql-complete";
 import { escapeHtml, highlightLines } from "../../lib/sql-highlight";
 import { catalogView, loadColumns, loadFunctions } from "../../stores/catalog";
 import { dialect } from "../../stores/dialect";
+import { editorHeight, setSqlHeight } from "../../stores/layout";
 import { Completions, type Placement } from "./Completions";
 import "./sql-editor.css";
 
@@ -94,6 +97,23 @@ export function SqlEditor(props: SqlEditorProps) {
 	const first = createMemo(() => (own.current ? lineAt(starts(), own.current[0]) : -1));
 	const last = createMemo(() => (own.current ? lineAt(starts(), own.current[1]) : -1));
 	const isShaded = (i: number) => i >= first() && i <= last() && first() >= 0;
+
+	/** Read off the last line, since the layer's own scrollHeight never falls below the box. */
+	const measure = () => {
+		const end = layer?.lastElementChild as HTMLElement | null | undefined;
+		// A hidden pane has no layout; the observer measures again once it shows.
+		if (!layer || !end || !layer.offsetHeight) return;
+		const pad = Number.parseFloat(getComputedStyle(layer).paddingBottom) || 0;
+		setSqlHeight(Math.ceil(end.offsetTop + end.offsetHeight + pad));
+	};
+	createEffect(on(lines, measure));
+	// A new width wraps the lines differently.
+	onMount(() => {
+		if (!layer) return;
+		const ro = new ResizeObserver(measure);
+		ro.observe(layer);
+		onCleanup(() => ro.disconnect());
+	});
 
 	// Completion: a request opens the list, and what it shows follows the text and the caret.
 	const listId = createUniqueId();
@@ -335,6 +355,7 @@ export function SqlEditor(props: SqlEditorProps) {
 					call(own.onScroll, e);
 				}}
 			/>
+			<Splitter size={editorHeight} edge="bottom" label="Resize the editor" />
 			<Show when={shown()}>
 				{(r) => (
 					<Completions
