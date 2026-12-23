@@ -1,6 +1,6 @@
 pkgbase = zetta-bin
 	pkgdesc = Database explorer for Postgres and SQLite in a single binary
-	pkgver = 0.1.3
+	pkgver = 0.1.6
 	pkgrel = 1
 	url = https://github.com/dagimg-dot/zetta
 	arch = x86_64
@@ -10,9 +10,9 @@ pkgbase = zetta-bin
 	conflicts = zetta
 	options = !strip
 	options = !debug
-	source_x86_64 = zetta-0.1.3-linux-x86_64.tar.gz::https://github.com/dagimg-dot/zetta/releases/download/v0.1.3/zetta-0.1.3-linux-x86_64.tar.gz
-	sha256sums_x86_64 = e58886fddf8c000888abcbd289479468d0e15fbf5ca3776f9d6bb8e05434c089
-	source_aarch64 = zetta-0.1.3-linux-aarch64.tar.gz::https://github.com/dagimg-dot/zetta/releases/download/v0.1.3/zetta-0.1.3-linux-aarch64.tar.gz
-	sha256sums_aarch64 = 8c8f34dd4b95a289224751ad5055c6329a7a426fbc0b1a4e43a1d952423a3a05
+	source_x86_64 = zetta-0.1.6-linux-x86_64.tar.gz::https://github.com/dagimg-dot/zetta/releases/download/v0.1.6/zetta-0.1.6-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 339fd826879ccff2dd2512712ccd4b5adc1d379babea8d84e9e6e0a1ce475393
+	source_aarch64 = zetta-0.1.6-linux-aarch64.tar.gz::https://github.com/dagimg-dot/zetta/releases/download/v0.1.6/zetta-0.1.6-linux-aarch64.tar.gz
+	sha256sums_aarch64 = c4cf8c327f63c0d78b8569745d51b0de3e8c4dd913c9b94a450523d47ef2d7a2
 
 pkgname = zetta-bin
