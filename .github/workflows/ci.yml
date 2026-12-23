@@ -187,14 +187,13 @@ jobs:
         include:
           - { name: linux-x86_64, runner: ubuntu-latest }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { name: macos-aarch64, runner: macos-latest }
           - { name: windows-x86_64, runner: windows-latest }
           - { name: windows-aarch64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
-    steps:
+    steps: &smoke-steps
       - uses: actions/download-artifact@v8
         with:
           name: binaries
@@ -218,6 +217,19 @@ jobs:
           fi
           : > smoke.db
           "$bin" query smoke.db "create table t (x); insert into t values (42); select x from t" | grep -q 42
+
+  # Not in the needs of release: GitHub can take hours to find a macOS machine, or give up.
+  smoke-macos:
+    needs: binaries
+    strategy:
+      matrix:
+        include:
+          - { name: macos-aarch64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps: *smoke-steps
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
