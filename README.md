@@ -11,7 +11,7 @@ Browse and query in your browser, or run SQL from the shell.</p>
 <a href="https://github.com/dagimg-dot/zetta/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dagimg-dot/zetta?style=flat-square&color=EA580C&label=release"></a>
 <a href="https://github.com/dagimg-dot/zetta/releases"><img alt="GitHub downloads" src="https://img.shields.io/github/downloads/dagimg-dot/zetta/total?style=flat-square&logo=github&label=downloads&color=EA580C"></a>
 <a href="https://hub.docker.com/r/workflowjd/zetta"><img alt="Docker pulls" src="https://img.shields.io/docker/pulls/workflowjd/zetta?style=flat-square&logo=docker&logoColor=white&label=docker%20pulls&color=EA580C"></a>
-<a href="https://github.com/dagimg-dot/zetta/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/dagimg-dot/zetta/ci.yml?branch=main&style=flat-square&label=ci"></a>
+<a href="https://github.com/dagimg-dot/zetta/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/dagimg-dot/zetta/ci.yml?event=push&style=flat-square&label=ci"></a>
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-555?style=flat-square"></a>
 </p>
 
