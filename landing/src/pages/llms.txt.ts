@@ -1,5 +1,5 @@
 import type { APIRoute } from "astro";
-import { faq, installCmd, links, release } from "../site";
+import { faq, installCmd, installUrl, links, release } from "../site";
 
 /** The site for language models, in the llms.txt format: https://llmstxt.org */
 export const GET: APIRoute = ({ site }) => {
@@ -30,7 +30,7 @@ zetta supports Postgres and SQLite only. It does not support MySQL, SQL Server o
 ## Install
 
 - [Latest release](${links.releases}): binaries for every platform with SHA256SUMS
-- [Install script](https://raw.githubusercontent.com/dagimg-dot/zetta/main/install.sh): picks the build for the system and checks its checksum
+- [Install script](${installUrl}): picks the build for the system and checks its checksum
 - [Docker image](${links.docker}): a static binary on scratch for amd64 and arm64
 
 ## FAQ

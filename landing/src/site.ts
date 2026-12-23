@@ -70,8 +70,9 @@ export const faq = [
 	},
 ];
 
-export const installCmd =
-	"curl -fsSL https://raw.githubusercontent.com/dagimg-dot/zetta/main/install.sh | sh";
+/** netlify.toml serves install.sh from the main branch at this address. */
+export const installUrl = "https://tryzetta.netlify.app/install.sh";
+export const installCmd = `curl -fsSL ${installUrl} | sh`;
 
 /** The compose file the Compose section shows, as the copy button copies it. */
 export const composeYaml = `services:

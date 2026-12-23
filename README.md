@@ -50,7 +50,7 @@ Browse and query in your browser, or run SQL from the shell.</p>
 **Linux and macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dagimg-dot/zetta/main/install.sh | sh
+curl -fsSL https://tryzetta.netlify.app/install.sh | sh
 ```
 
 The script picks the build for your system, checks it against the release's `SHA256SUMS` and installs `zetta` to `/usr/local/bin`, or `~/.local/bin` when that is not writable. Set `ZETTA_VERSION` to pin a release or `ZETTA_INSTALL_DIR` to choose the directory.
